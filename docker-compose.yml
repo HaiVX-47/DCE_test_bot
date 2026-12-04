@@ -37,6 +37,18 @@ services:
       ZALO_APP_SECRET: ${ZALO_APP_SECRET:-}
       ZALO_OA_ACCESS_TOKEN: ${ZALO_OA_ACCESS_TOKEN:-}
       ZALO_REFRESH_TOKEN: ${ZALO_REFRESH_TOKEN:-}
+      ZALO_WEBHOOK_RELAY_SECRET: ${ZALO_WEBHOOK_RELAY_SECRET:-}
+      ZALO_WEBHOOK_RELAY_ONLY: ${ZALO_WEBHOOK_RELAY_ONLY:-true}
+    networks:
+      default: {}
+      dce-webhook-relay:
+        aliases:
+          - dce-test-bot-relay
+
+networks:
+  dce-webhook-relay:
+    external: true
+    name: dce-webhook-relay
 
 volumes:
   pg_data:
