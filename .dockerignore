@@ -1,0 +1,20 @@
+node_modules
+dist
+build
+coverage
+**/.venv
+**/__pycache__
+**/*.pyc
+**/evaluation-results
+.pytest_cache
+.ruff_cache
+.env
+.env.*
+!.env.example
+.zalo_token.json
+.zalo_sessions.json
+*.log
+.git
+.DS_Store
+REF. DOC
+

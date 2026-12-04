@@ -1,0 +1,27 @@
+{
+  "experiment-1796356494949-8bvp8": {
+    "consecutiveSpamCount": 0,
+    "customerMessageCount": 2,
+    "isPaused": false,
+    "pauseReason": null,
+    "pausedAt": null,
+    "processedCustomerMessageIds": [
+      "experiment-user-1796356497772-d9du5h",
+      "experiment-user-1796356514593-g7j0er"
+    ],
+    "startedAt": 1796356497799,
+    "expiresAt": 1796442897799
+  },
+  "experiment-1796356629727-xz9cv": {
+    "consecutiveSpamCount": 0,
+    "customerMessageCount": 1,
+    "isPaused": false,
+    "pauseReason": null,
+    "pausedAt": null,
+    "processedCustomerMessageIds": [
+      "experiment-user-1796356633824-0j0os7"
+    ],
+    "startedAt": 1796356633828,
+    "expiresAt": 1796443033828
+  }
+}

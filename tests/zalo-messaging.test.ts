@@ -1,0 +1,49 @@
+import './setup';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { setZaloLive } from '../src/config/env';
+import { sendZaloOATextRequest, probeZaloOAToken } from '../src/modules/zalo/messaging/client';
+import { grantTestSendUnlock, revokeTestSendUnlock, hasTestSendUnlock, TEST_SEND_UNLOCK_MS } from '../src/modules/zalo/messaging/test-send-unlock';
+import { wasRecentlySentByBot } from '../src/modules/zalo/messaging/outbound-tracking';
+
+// Never send a real request; never persist a test unlock to disk.
+test('OA client gates all HTTP sends while preserving #test / #endtest and the fixed status probe', async (t) => {
+  const calls: { url: string; init?: RequestInit }[] = [];
+  const user = `unit-${randomUUID()}`;
+  const other = `unit-${randomUUID()}`;
+  t.mock.method(fs, 'writeFileSync', () => {});
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    calls.push({ url, init });
+    return new Response(JSON.stringify({ error: 0 }), { status: 200 });
+  });
+  try {
+    setZaloLive(false);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'blocked'), /ZALO_OA_SEND_BLOCKED/);
+    await assert.rejects(probeZaloOAToken('fake'), /ZALO_OA_STATUS_PROBE_BLOCKED/);
+    assert.equal(calls.length, 0);
+    const now = Date.now();
+    assert.equal(grantTestSendUnlock([user], now), now + TEST_SEND_UNLOCK_MS);
+    assert.equal(hasTestSendUnlock(user), true);
+    await sendZaloOATextRequest('fake', user, 'test message');
+    await assert.rejects(sendZaloOATextRequest('fake', other, 'blocked'), /ZALO_OA_SEND_BLOCKED/);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { recipient: { user_id: user }, message: { text: 'test message' } });
+    assert.equal(calls[0].init?.method, 'POST');
+    assert.equal(wasRecentlySentByBot([user], 'test message'), true);
+    revokeTestSendUnlock([user]);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'ended'), /ZALO_OA_SEND_BLOCKED/);
+    grantTestSendUnlock([user], Date.now() - TEST_SEND_UNLOCK_MS - 1000);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'expired'), /ZALO_OA_SEND_BLOCKED/);
+    setZaloLive(true);
+    await sendZaloOATextRequest('fake', other, 'live message');
+    await probeZaloOAToken('fake');
+    assert.equal(calls.length, 3);
+    assert.ok(calls.every(c => c.url === 'https://openapi.zalo.me/v3.0/oa/message/cs'));
+    assert.deepEqual(JSON.parse(String(calls[2].init?.body)), { recipient: { user_id: 'test_health_check_user' }, message: { text: 'ping' } });
+  } finally {
+    revokeTestSendUnlock([user, other]);
+    setZaloLive(false);
+  }
+});
