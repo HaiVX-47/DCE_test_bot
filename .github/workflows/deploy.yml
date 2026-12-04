@@ -1,4 +1,4 @@
-name: CI/CD DCE ShipBot
+name: CI/CD DCE Test Bot
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: deploy-production
+  group: deploy-test-bot
   cancel-in-progress: true
 
 jobs:
@@ -45,7 +45,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v6
         with:
-          images: ghcr.io/${{ github.repository }}
+          images: ghcr.io/haivx-47/dce-test-bot
           tags: |
             type=raw,value=latest
             type=sha,prefix=sha-
@@ -74,15 +74,23 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           script: |
             set -e
-            cd ~/dichung-ai-stack/DCE_shipbot
+            cd ~/dichung-ai-stack/DCE_test_bot
             git pull origin main
-            # Nếu repo Private thì mở comment dòng dưới:
-            # echo "${{ secrets.GHCR_READ_TOKEN }}" | docker login ghcr.io -u hoang-ama --password-stdin
-            if docker compose version >/dev/null 2>&1; then
-              COMPOSE="docker compose"
-            else
-              COMPOSE="docker-compose"
+            # Thêm secret GHCR_READ_TOKEN nếu Docker image trên GHCR là private.
+            if [ -n "${{ secrets.GHCR_READ_TOKEN }}" ]; then
+              echo "${{ secrets.GHCR_READ_TOKEN }}" | docker login ghcr.io -u HaiVX-47 --password-stdin
             fi
+            if docker compose version >/dev/null 2>&1; then
+              COMPOSE="docker compose -p dce-test"
+            else
+              COMPOSE="docker-compose -p dce-test"
+            fi
+            $COMPOSE up -d postgres
             $COMPOSE pull app
-            $COMPOSE up -d --no-deps app
-            docker image prune -f
+            $COMPOSE up -d --no-deps --no-build app
+            for attempt in $(seq 1 30); do
+              if curl -fsS http://127.0.0.1:2701/api/health >/dev/null; then exit 0; fi
+              sleep 2
+            done
+            $COMPOSE logs --tail=100 app
+            exit 1
