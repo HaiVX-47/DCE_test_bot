@@ -13,6 +13,9 @@ function safeField(f: Field, value: unknown): string | undefined {
   if (f.kind === 'count' && typeof value === 'number' && Number.isInteger(value)) value = String(value);
   if (typeof value !== 'string' || !value.trim() || value.length > 500) return;
   let s = value.trim();
+  if (f.key === 'destination' || f.key === 'destinationAddress') {
+    s = s.replace(/^(?:(?:mình|tôi|anh|chị|em|chúng tôi|chúng mình)\s+)?(?:muốn\s+)?(?:đi\s+đến|đi\s+tới|đi|đến|tới)\s+/iu, '').trim();
+  }
   if (f.kind === 'address') {
     // Keep a phone volunteered in the same sentence out of the address field.
     s = s.replace(/[\s,;/-]+(?:(?:sđt|số điện thoại|liên hệ|phone)(?:\s+(?:của (?:mình|tôi|anh|chị))?)?\s*(?:là|:)?\s*)?(?:\+84|0)\d(?:[\s.-]?\d){8,9}\s*$/iu, '').trim();
@@ -46,6 +49,15 @@ function ruleExtractText(message: string, setup: BookingSetup, history: any[], e
       if (safe && isGrounded(message, safe, field)) patch[key] = safe;
     }
   };
+  // Explicit form-like messages are common in testing and should not need an
+  // LLM call just to read clearly labelled fields.
+  for (const segment of message.split(/[;\n]+/u)) {
+    const labelled = segment.match(/^\s*([^:：]{1,60})\s*[:：]\s*(.+?)\s*$/u);
+    if (!labelled) continue;
+    const label = fold(labelled[1]);
+    const field = setup.fields.find((item) => [item.label, ...item.aliases, item.key].some((alias) => fold(alias) === label));
+    if (field) put(field.key, labelled[2]);
+  }
   const captures: Array<[string, RegExp]> = [
     ['pickupAddress', /(?:đón(?:\s+(?:mình|tôi|anh|chị|em|chúng tôi|chúng mình))?\s+(?:tại|ở)|đón\s+(?:tại|ở)|điểm đón\s*(?:là|:)?|lấy hàng\s+(?:tại|ở))\s+(.+?)(?=\s+(?:rồi|sau đó|đến điểm|đi đến|đưa đến|lúc|vào lúc|ngày mai|hôm nay|ngày kia|cho\s+\d+\s+người|sđt|số điện thoại|liên hệ)\b|$)/iu],
     ['destinationAddress', /(?:điểm đến\s*(?:là|:)?|đi\s+(?:đến|tới)|đưa\s+(?:mình|tôi|anh|chị)?\s*(?:đến|tới))\s+(.+?)(?=\s+(?:lúc|vào lúc|ngày mai|hôm nay|ngày kia|cho\s+\d+\s+người|sđt|số điện thoại|liên hệ)\b|$)/iu],
@@ -205,6 +217,27 @@ async function geminiExtract(setup: BookingSetup, message: string, history: any[
   const askable = askableFields.map(({ key, label }) => ({ key, label }));
   const system = `Bạn là trợ lý ${setup.geminiPrimary ? 'tư vấn' : 'dự phòng'} cho dịch vụ ${SERVICE_LABELS[setup.service]}. ${setup.instructions}\nĐọc tối đa 7 lượt gần nhất và đối chiếu tin nhắn mới nhất với dữ liệu hiện có. Trả JSON {"fields":{},"clearFields":[],"reply":"..."}. Chỉ đưa vào fields các giá trị được khách nói rõ ở tin mới nhất. Chỉ đưa key vào clearFields khi khách nói rõ muốn xóa/bỏ trường đó; tuyệt đối không coi việc không nhắc lại là xóa. reply phải trả lời câu hỏi/yêu cầu mới nhất của khách một cách tự nhiên, dựa trên thông tin có sẵn. Nếu cần hỏi thêm, chỉ hỏi tối đa hai trường nằm trong askableFields được truyền vào; tuyệt đối không hỏi trường nào ngoài danh sách này. Trước khi Ops xác nhận đã báo giá, không được hỏi tên hoặc số điện thoại liên hệ. Không tự báo giá, không tuyên bố đã đặt xe/chuyển cho nhân viên, không tự bịa chính sách. Nếu không biết câu trả lời, nói rõ nhân viên cần hỗ trợ.`;
   return call(system, { message, history: recentHistory(history, message).slice(-7), currentInfo: fields, askableFields: askable }, fieldsSchema(setup));
+}
+
+async function geminiFinalReview(setup: BookingSetup, message: string, history: any[], fields: Record<string, string>, call: ModelCall) {
+  const fieldsToReview = setup.fields
+    .filter((field) => Boolean(fields[field.key]))
+    .map(({ key, label, kind }) => ({ key, label, kind: kind || 'text', value: fields[key] }));
+  const system = `Bạn rà soát tính nhất quán của bản nháp đặt dịch vụ ${SERVICE_LABELS[setup.service]}. Đối chiếu từng giá trị hiện có với toàn bộ hội thoại gần đây. Không trích xuất thêm, không sửa dữ liệu và không suy diễn. Một trường chỉ hợp lệ khi khách đã cung cấp rõ giá trị đó và không có tin nhắn sau đó sửa hoặc phủ nhận nó; giá trị mặc định do hệ thống đặt vẫn hợp lệ nếu đúng với quy tắc dịch vụ. Trả JSON {"valid":boolean,"invalidFields":["fieldKey"]}. Chỉ liệt kê key có trong danh sách fieldsToReview khi giá trị không được khách nói, mâu thuẫn với hội thoại, hoặc sai định dạng rõ ràng. valid phải là true khi không có trường sai; nếu có trường sai thì valid=false và liệt kê đúng các key đó. Không viết câu trả lời cho khách.`;
+  const schema = {
+    type: Type.OBJECT,
+    required: ['valid', 'invalidFields'],
+    properties: {
+      valid: { type: Type.BOOLEAN },
+      invalidFields: { type: Type.ARRAY, items: { type: Type.STRING, enum: setup.fields.map((field) => field.key) } },
+    },
+  };
+  return call(system, {
+    latestMessage: message,
+    recentHistory: recentHistory(history, message).slice(-7),
+    service: setup.service,
+    fieldsToReview,
+  }, schema);
 }
 
 export async function bookingStep(setup: BookingSetup, message: string, history: any[], current: any, call: ModelCall, trace: (step: AITraceStep) => void) {

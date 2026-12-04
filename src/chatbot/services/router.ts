@@ -1,4 +1,4 @@
-import { GROUP_MENU,GROUP_LABELS,SUBS,SERVICE_LABELS,subMenu,type MainVertical,type SubVertical } from '../../shared/service-menu';
+import { GROUP_MENU,GROUP_CHOICES,GROUP_LABELS,SUBS,SERVICE_LABELS,subMenu,type MainVertical,type SubVertical } from '../../shared/service-menu';
 import { SUPPORT_MESSAGE } from '../../shared/support-message';
 import { baseInfo } from '../validation/field-check';
 import { callGemini,Type,type ModelCall } from './gemini-client';
@@ -85,11 +85,11 @@ async function routeConversationCore(message:string,history:any[]=[],current:any
  function done(reply:string,shippingInfo:any,quickReplies:string[]=[],source:AITraceSource='rule',reason='SERVICE_ROUTER'){
   // The model used for extraction is not necessarily the author of the customer-facing reply.
   // Prefer the explicit output node so model extraction does not mislabel a rule-generated question.
-  const answerSource: AITraceSource = steps.some((step) => step.node === 'rule_reply') ? 'rule' : source;
+  const answerSource: AITraceSource = source === 'rule_fallback' ? source : steps.some((step) => step.node === 'rule_reply') ? 'rule' : source;
   trace({node:'final',status:'ok',reason:'FINAL_RESPONSE',detail:{reply,shippingInfo}});const aiTrace:AITrace={source:answerSource,reason,elapsedMs:Date.now()-start,steps};if(chatbotAI.logRoutes)console.info(`[AI ROUTE] service=${shippingInfo.subVertical||'selection'} source=${answerSource} reason=${reason} elapsed_ms=${aiTrace.elapsedMs}`);return {reply,shippingInfo,quickReplies,aiTrace};}
  const cleanMenu=(g?:MainVertical)=>({...baseInfo({}),mainVertical:g,subVertical:undefined,completionRate:0,isComplete:false,isConfirmed:false,missingFields:[],missingKeys:[],nextAction:g?'SELECT_SERVICE':'SELECT_GROUP',nextQuestion:g?subMenu(g):GROUP_MENU});
  const supportMenu=()=>({...cleanMenu(),needsStaff:true,nextAction:'NEEDS_STAFF'});
- const selectMenu=(g?:MainVertical)=>done(g?subMenu(g):GROUP_MENU,cleanMenu(g),[]);
+ const selectMenu=(g?:MainVertical)=>done(g?subMenu(g):GROUP_MENU,cleanMenu(g),g?[]:GROUP_CHOICES);
  const isResetCommand=/^(?:đổi dịch vụ|chọn lại dịch vụ|menu|tạo đơn mới|đơn mới|reset)$/iu.test(message);
  const isMenuGreeting=/^(?:chao(?: ban| em| anh| chi)?|xin chao|hi|hello|alo)$/u.test(norm(message));
  const zaloExpressOnly=options.channel==='zalo';
@@ -137,7 +137,7 @@ async function routeConversationCore(message:string,history:any[]=[],current:any
       }catch(geminiError){trace({node:'service_router_gemini',status:'error',reason:'GEMINI_MENU_CLASSIFICATION_FAILED',detail:errorDetail(geminiError)});return done(SUPPORT_MESSAGE,supportMenu(),[],'rule_fallback','AI_FALLBACK_FAILED');}
     }
   }
-  if(!group&&!selectedGroup){trace({node:'service_router',status:'ok',reason:'SELECT_GROUP',detail:{selectedGroup}});return done(GROUP_MENU,cleanMenu(),[],source,'SELECT_GROUP');}
+  if(!group&&!selectedGroup){trace({node:'service_router',status:'ok',reason:'SELECT_GROUP',detail:{selectedGroup}});return done(GROUP_MENU,cleanMenu(),GROUP_CHOICES,source,'SELECT_GROUP');}
   if(!group&&selectedGroup&&!selectedSub){trace({node:'service_router',status:'ok',reason:'GROUP_SELECTED',detail:{selectedGroup}});return done(subMenu(selectedGroup),cleanMenu(selectedGroup),[],source,'GROUP_SELECTED');}
   if(group&&!selectedSub)return selectMenu(group);
   if(!group&&selectedGroup)group=selectedGroup;

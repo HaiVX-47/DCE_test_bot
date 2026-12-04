@@ -279,12 +279,14 @@ export async function runPassengerAgentTurn(input: PassengerAgentTurnInput): Pro
   let flow: Flow = previous.flow || selectedNow;
   let fields: Record<string, unknown> = { ...(previous.flow === flow ? previous.fields : {}) };
   if (flow === 'rental' && (fields.driverOption === undefined || fields.driverOption === null)) fields.driverOption = 'with_driver';
+  let geminiCalled = false;
   try {
     const allKeys = ['customerName','customerPhone','pickupAddress','destinationAddress','itinerary','startsAt','endsAt','pickupAt','passengerCount','driverOption','isRoundTrip','notes'];
     const schema = { type: Type.OBJECT, required: ['fields'], properties: {
       flow: { type: Type.STRING, enum: ['ride','rental','unknown'] },
       fields: { type: Type.OBJECT, properties: Object.fromEntries(allKeys.map((key) => [key, { type: Type.STRING }])) },
     } };
+    geminiCalled = true;
     const generated = await callGemini(system, requestInput, schema);
     const parsed = generated.value || {};
     if (!parsed.fields || typeof parsed.fields !== 'object' || Array.isArray(parsed.fields)) throw new Error('GEMINI_RESPONSE_SCHEMA');
