@@ -49,14 +49,16 @@ test('OA client gates all HTTP sends while preserving #test / #endtest and the f
   }
 });
 
-test('human pause gates only AI send purposes, never CRM operator messages', async (t) => {
+test('human pause blocks every automatic purpose but allows an explicit CRM operator message', async (t) => {
   const user = `pause-${randomUUID()}`;
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ error: 0 }), { status: 200 }));
   setZaloLive(true);
   await setHumanPauseUntil([user], Date.now() + 60_000);
   try {
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'AI reply', 'AI_REPLY'), /ZALO_OA_SEND_BLOCKED/);
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'follow up', 'AI_FOLLOW_UP'), /ZALO_OA_SEND_BLOCKED/);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'AI reply', 'AI_REPLY'), /ZALO_HUMAN_PAUSE_BLOCKED/);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'follow up', 'AI_FOLLOW_UP'), /ZALO_HUMAN_PAUSE_BLOCKED/);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'test control', 'TEST_CONTROL'), /ZALO_HUMAN_PAUSE_BLOCKED/);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'business notice', 'BUSINESS_NOTIFICATION'), /ZALO_HUMAN_PAUSE_BLOCKED/);
     await assert.doesNotReject(sendZaloOATextRequest('fake', user, 'manual CRM', 'MANUAL_CRM'));
   } finally {
     await clearHumanPause([user]);

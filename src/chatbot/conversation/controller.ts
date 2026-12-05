@@ -84,7 +84,7 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       userIdByApp: user_id_by_app,
       message,
       timestamp: payload?.timestamp,
-      oaId: payload?.oa_id,
+      oaId: payload?.oa_id || sender?.id,
     });
     return;
   }
@@ -100,7 +100,7 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
     return;
   }
 
-  const userId = String(user_id_by_app || sender?.id || '').trim();
+  const userId = normalizeZaloId(user_id_by_app) || normalizeZaloId(sender?.id) || '';
   const rawUserText = message?.text;
   const isInboundUserEvent = typeof event_name === 'string' && /^user_send_(?:text|image|file|sticker|video|gif|audio|voice)$/i.test(event_name);
   const userText = typeof rawUserText === 'string' && rawUserText.trim()
@@ -126,6 +126,9 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       const pauseUntil = await getHumanPauseUntil(allLinkedIds);
       if (getConversationGeneration(allLinkedIds) !== startGeneration || (pauseUntil && pauseUntil > Date.now())) {
         console.info(`[HUMAN_PAUSE_SKIP] stage=${stage} customer=${userId}`);
+        if (stage.includes('AFTER') || stage.includes('IN_FLIGHT') || stage === 'BEFORE_SEND') {
+          console.info(`[HUMAN_PAUSE_DROP_AI_RESULT] stage=${stage} customer=${userId}`);
+        }
         return false;
       }
       return true;
@@ -140,6 +143,43 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
     try {
       const trimmed = userText.trim();
       const testCommand = trimmed.toLocaleLowerCase('en-US');
+      const now = Date.now();
+      const messageId = String(message?.msg_id || '').trim();
+      const { session } = ensureActiveChatSession(userId, { linkedIds: allLinkedIds, initialInfo: {} });
+      ensureConversationControl(session);
+      if (messageId && session.processedCustomerMessageIds.includes(messageId)) {
+        console.info(`[Zalo OA] Ignored persisted duplicate customer message ${messageId} for ${userId}`);
+        return;
+      }
+
+      // Handover takes precedence over #test, #endtest, staff routing, spam and
+      // session limits. Customer activity renews the rolling 30-minute deadline
+      // but cannot trigger an outbound message or AI work.
+      const activePauseUntil = await getHumanPauseUntil(allLinkedIds);
+      if (activePauseUntil && activePauseUntil > now) {
+        if (messageId) {
+          session.processedCustomerMessageIds.push(messageId);
+          if (session.processedCustomerMessageIds.length > 200) session.processedCustomerMessageIds.splice(0, session.processedCustomerMessageIds.length - 200);
+        }
+        if (testCommand === '#endtest') revokeTestSendUnlock(allLinkedIds);
+        session.lastActive = now;
+        session.lastCustomerMessageAt = now;
+        session.idleFollowUpSent = true;
+        session.humanTakeover = true;
+        session.humanTakeoverBy = session.humanTakeoverBy || 'Tư vấn viên (Zalo OA)';
+        session.history.push({ role: 'user', content: userText });
+        const renewedUntil = await setHumanPauseUntil(allLinkedIds, now + HUMAN_PAUSE_MS);
+        await recordCrmInteraction(userId, 'user', userText, session.currentInfo, undefined, session.sessionId);
+        saveSessionsCache();
+        console.info(`[HUMAN_PAUSE_EXTENDED] reason=CUSTOMER_ACTIVITY customer=${userId} message_id=${messageId || 'none'} until=${new Date(renewedUntil).toISOString()} outbound=false`);
+        return;
+      }
+      if (session.humanTakeover || allLinkedIds.some((id) => inMemoryCustomers.get(id)?.human_takeover)) {
+        session.humanTakeover = false;
+        session.humanTakeoverBy = undefined;
+        session.humanTakeoverAt = undefined;
+        await clearExpiredHumanPauseForIds(allLinkedIds, now);
+      }
 
       // #test grants this Zalo user a 30-minute exception to the global outbound
       // switch. Incoming webhooks remain enabled, and their messages use the
@@ -187,38 +227,6 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
 
       // 3. PHIÊN CHAT CỐ ĐỊNH 24H CHO KHÁCH HÀNG ZALO OA; khách chọn nhóm rồi chọn nhánh con
       const isResetOrder = /^(?:tạo\s*đơn\s*mới|đơn\s*mới|hủy\s*đơn|làm\s*lại|reset)\b/i.test(trimmed);
-      const { session } = ensureActiveChatSession(userId, {
-        linkedIds: allLinkedIds,
-        initialInfo: {},
-      });
-
-      const now = Date.now();
-      ensureConversationControl(session);
-      const messageId = String(message?.msg_id || '').trim();
-      if (messageId && session.processedCustomerMessageIds.includes(messageId)) {
-        console.info(`[Zalo OA] Ignored persisted duplicate customer message ${messageId} for ${userId}`);
-        return;
-      }
-      // Human pause is independent of the AI message/session limits. The customer
-      // turn is retained in CRM/history but does not mutate shippingInfo or call AI.
-      const pauseUntil = await getHumanPauseUntil(allLinkedIds);
-      if (pauseUntil && pauseUntil > now) {
-        if (messageId) {
-          session.processedCustomerMessageIds.push(messageId);
-          if (session.processedCustomerMessageIds.length > 200) session.processedCustomerMessageIds.splice(0, session.processedCustomerMessageIds.length - 200);
-        }
-        session.lastActive = now;
-        session.lastCustomerMessageAt = now;
-        session.idleFollowUpSent = true;
-        session.humanTakeover = true;
-        session.humanTakeoverBy = session.humanTakeoverBy || 'Tư vấn viên (Zalo OA)';
-        session.history.push({ role: 'user', content: userText });
-        const renewedUntil = await setHumanPauseUntil(allLinkedIds, now + HUMAN_PAUSE_MS);
-        await recordCrmInteraction(userId, 'user', userText, session.currentInfo, undefined, session.sessionId);
-        saveSessionsCache();
-        console.info(`[HUMAN_PAUSE_EXTENDED] reason=CUSTOMER_ACTIVITY customer=${userId} until=${new Date(renewedUntil).toISOString()}`);
-        return;
-      }
       if (!await generationStillCurrent('BEFORE_AI')) return;
       if (!session.isPaused && session.customerMessageCount >= MAX_CUSTOMER_MESSAGES) {
         if (messageId) session.processedCustomerMessageIds.push(messageId);
@@ -276,7 +284,9 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
           history: session.history,
           currentInfo: session.currentInfo,
           debug: false,
+          shouldContinue: () => generationStillCurrent('AGENT_IN_FLIGHT'),
         });
+        if ('humanPauseSuperseded' in agentResult && agentResult.humanPauseSuperseded) return;
         if (!await generationStillCurrent('AFTER_AGENT')) return;
         session.history.push({ role: 'user', content: userText });
         session.currentInfo = agentResult.shippingInfo || session.currentInfo;
@@ -286,7 +296,7 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
         const opsUserId = String(supplierState.dceOpsUserId || '').trim();
         if (opsUserId) {
           const warning = '🧪 KIỂM THỬ DEV — CHỈ GỬI NỘI BỘ, KHÔNG GỬI KHÁCH. Em là dev; anh/chị bỏ qua tin nhắn này, tuyệt đối không chuyển tiếp nội dung cho khách.';
-          const handover = agentResult.handoverContext;
+          const handover = 'handoverContext' in agentResult ? agentResult.handoverContext : undefined;
           const preview = [
             warning,
             `Khách Zalo ID: ${userId}`,
@@ -312,6 +322,7 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
         primaryUserId: userId,
         chatSessionId: session.sessionId,
         messageText: trimmed,
+        shouldContinue: () => generationStillCurrent('ORCHESTRATOR_IN_FLIGHT'),
       });
       if (!await generationStillCurrent('AFTER_ORCHESTRATOR')) return;
       if (orchestratorResult.handled) {
@@ -347,7 +358,7 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       const closingReply =
         session.currentInfo?.subVertical === 'express' ||
         (!session.currentInfo?.mainVertical && (session.currentInfo?.sender?.address || session.currentInfo?.isConfirmed))
-          ? await handleCustomerClosingWorkflow(userId, userText)
+          ? await handleCustomerClosingWorkflow(userId, userText, () => generationStillCurrent('CLOSING_IN_FLIGHT'))
           : null;
       if (closingReply) {
         if (!await generationStillCurrent('AFTER_CLOSING')) return;

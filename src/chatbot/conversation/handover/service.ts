@@ -10,7 +10,7 @@ import { invalidateConversationGeneration } from '../locks';
 
 export interface OAAdminIntervention {
   eventName: string;
-  adminId: string;
+  adminId: unknown;
   recipient?: { id?: unknown; user_id?: unknown };
   userIdByApp?: unknown;
   message?: { msg_id?: unknown; text?: unknown };
@@ -26,16 +26,23 @@ function eventTime(value: unknown, now: number): number {
   const number = typeof value === 'number' ? value : typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : NaN;
   if (!Number.isFinite(number) || number <= 0) return now;
   const ms = number < 100_000_000_000 ? number * 1000 : number;
-  // Ignore absurd future/ancient values as clock/data corruption.
-  return ms < now - 7 * 24 * 60 * 60 * 1000 || ms > now + 5 * 60 * 1000 ? now : ms;
+  // Preserve valid old timestamps: late webhook retries must not restart an
+  // already expired takeover. Reject implausible future/ancient data.
+  return ms < now - 30 * 24 * 60 * 60 * 1000 || ms > now + 5 * 60 * 1000 ? NaN : ms;
+}
+
+function messageId(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.trim() || undefined;
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value);
+  return undefined;
 }
 
 function isDuplicateAdminEvent(event: OAAdminIntervention, customerId: string, timestamp: number): boolean {
-  const messageId = normalizeZaloId(event.message?.msg_id);
+  const msgId = messageId(event.message?.msg_id);
   // Never deduplicate on text alone. If there's no message ID, process the event.
-  if (!messageId) return false;
+  if (!msgId) return false;
   const oaId = normalizeZaloId(event.oaId) || 'oa';
-  const key = `${oaId}:${customerId}:${messageId}`;
+  const key = `${oaId}:${customerId}:${msgId}`;
   const now = Date.now();
   for (const [existing, expiresAt] of seenAdminMessages) {
     if (expiresAt > now) continue;
@@ -62,24 +69,34 @@ export async function handleOAIntervention(event: OAAdminIntervention): Promise<
     console.warn(`[HUMAN_HANDOVER_SKIP] reason=MISSING_CUSTOMER_RECIPIENT event=${event.eventName}`);
     return;
   }
+  const happenedAt = eventTime(event.timestamp, Date.now());
+  if (!Number.isFinite(happenedAt) || happenedAt + HUMAN_PAUSE_MS <= Date.now()) {
+    console.info(`[HUMAN_HANDOVER_SKIP] reason=STALE_OR_INVALID_EVENT customer=${recipientId}`);
+    return;
+  }
+  if (isDuplicateAdminEvent(event, recipientId, happenedAt)) {
+    console.info(`[OA_OUTBOUND_DUPLICATE] skipped=true source=OA_ADMIN customer=${recipientId} message_id=${messageId(event.message?.msg_id) || 'none'}`);
+    return;
+  }
+
+  // Deduplicate before linking IDs, invalidating generations, writing CRM, or
+  // extending the pause. The operation is deliberately process-local.
   const appUserId = normalizeZaloId(event.userIdByApp);
   if (appUserId) linkZaloIds(recipientId, appUserId);
   const customerIds = getLinkedZaloIds(recipientId).filter((id) => id !== adminId);
   if (!customerIds.includes(recipientId)) customerIds.unshift(recipientId);
-  const happenedAt = eventTime(event.timestamp, Date.now());
 
-  if (isDuplicateAdminEvent(event, recipientId, happenedAt)) {
-    console.info(`[OA_OUTBOUND_DUPLICATE] skipped=true source=OA_ADMIN customer=${recipientId}`);
-    return;
-  }
-
-  // Persist the deadline first. This path deliberately does not wait for the AI lock.
+  // Invalidate in-flight work and publish to RAM synchronously, before the
+  // first database await. This path deliberately does not wait for the AI lock.
   invalidateConversationGeneration(customerIds);
-  const existingDeadline = await getHumanPauseUntil(customerIds);
   const eventDeadline = happenedAt + HUMAN_PAUSE_MS;
   const now = Date.now();
-  const requestedDeadline = Math.max(existingDeadline || 0, eventDeadline);
-  if (requestedDeadline > now) await setHumanPauseUntil(customerIds, requestedDeadline);
+  const hadActivePauseInMemory = customerIds.some((id) => {
+    const deadline = Date.parse(String(inMemoryCustomers.get(id)?.human_pause_until || ''));
+    return Number.isFinite(deadline) && deadline > now;
+  });
+  const pauseWrite = eventDeadline > now ? setHumanPauseUntil(customerIds, eventDeadline) : Promise.resolve(0);
+  const requestedDeadline = Math.max(eventDeadline, await pauseWrite, await getHumanPauseUntil(customerIds) || 0);
 
   const { session } = ensureActiveChatSession(recipientId, {
     forceHumanTakeover: true,
@@ -130,9 +147,10 @@ export async function handleOAIntervention(event: OAAdminIntervention): Promise<
   await recordCrmInteraction(recipientId, 'agent', text, session.currentInfo, 'Tư vấn viên (Zalo OA)', session.sessionId);
   saveSessionsCache();
   if (paused) {
-    console.info(`[HUMAN_PAUSE_STARTED] duration_ms=${HUMAN_PAUSE_MS} customer=${recipientId} until=${new Date(pausedUntil).toISOString()}`);
+    const action = hadActivePauseInMemory ? 'EXTENDED' : 'STARTED';
+    console.info(`[HUMAN_PAUSE_${action}] duration_ms=${HUMAN_PAUSE_MS} customer=${recipientId} message_id=${messageId(event.message?.msg_id) || 'none'} until=${new Date(pausedUntil).toISOString()}`);
     logZaloEvent('outgoing_reply', `[Human Handover] OA admin message started pause for customer ${recipientId} until ${new Date(pausedUntil).toISOString()}`);
   } else {
-    console.info(`[HUMAN_PAUSE_EXPIRED] ignored_late_admin_event=true customer=${recipientId}`);
+    console.info(`[HUMAN_PAUSE_EXPIRED] ignored_late_admin_event=true customer=${recipientId} message_id=${messageId(event.message?.msg_id) || 'none'}`);
   }
 }

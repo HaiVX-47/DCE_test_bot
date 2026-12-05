@@ -30,6 +30,12 @@ export async function getHumanPauseUntil(userIds: string[]): Promise<number | un
       console.error('[Human Pause] Could not read persisted pause deadline:', error?.message);
     }
   }
+  // A handover may arrive while the database read is pending. Re-read RAM
+  // afterward so the caller's final outbound guard sees that newer deadline.
+  for (const id of ids) {
+    const value = toMillis(inMemoryCustomers.get(id)?.human_pause_until);
+    if (Number.isFinite(value)) latest = Math.max(latest, value);
+  }
   return latest || undefined;
 }
 
@@ -40,6 +46,22 @@ export async function setHumanPauseUntil(userIds: string[], pauseUntil: number):
     const current = toMillis(inMemoryCustomers.get(id)?.human_pause_until);
     if (Number.isFinite(current)) effectiveUntil = Math.max(effectiveUntil, current);
   }
+  // Publish the pause to the process before awaiting PostgreSQL so concurrent
+  // sends and in-flight AI checks observe it immediately.
+  const publishInMemory = (deadline: number) => {
+    for (const id of ids) {
+      const customer = inMemoryCustomers.get(id) || {
+        user_id: id, name: 'Khách hàng Zalo', phone: '', address: '', avatar: '', order_count: 0,
+        first_interaction: new Date().toISOString(), last_interaction: new Date().toISOString(),
+        last_message: '', shipping_info: {},
+      };
+      const current = toMillis(customer.human_pause_until);
+      customer.human_pause_until = new Date(Math.max(deadline, Number.isFinite(current) ? current : 0)).toISOString();
+      customer.human_takeover = true;
+      inMemoryCustomers.set(id, customer);
+    }
+  };
+  publishInMemory(effectiveUntil);
   if (databaseState.dbPool && ids.length) {
     try {
       await databaseState.dbPool.query(
@@ -60,25 +82,8 @@ export async function setHumanPauseUntil(userIds: string[], pauseUntil: number):
       console.error('[Human Pause] Could not persist pause deadline:', error?.message);
     }
   }
-  const iso = new Date(effectiveUntil).toISOString();
-  for (const id of ids) {
-    const customer = inMemoryCustomers.get(id) || {
-      user_id: id,
-      name: 'Khách hàng Zalo',
-      phone: '',
-      address: '',
-      avatar: '',
-      order_count: 0,
-      first_interaction: new Date().toISOString(),
-      last_interaction: new Date().toISOString(),
-      last_message: '',
-      shipping_info: {},
-    };
-    const current = toMillis(customer.human_pause_until);
-    customer.human_pause_until = new Date(Math.max(effectiveUntil, Number.isFinite(current) ? current : 0)).toISOString();
-    customer.human_takeover = true;
-    inMemoryCustomers.set(id, customer);
-  }
+  // If persistence knew of a later deadline than RAM, publish that as well.
+  publishInMemory(effectiveUntil);
   return effectiveUntil;
 }
 
@@ -105,16 +110,6 @@ export async function clearHumanPause(userIds: string[]): Promise<void> {
 
 export async function clearExpiredHumanPauseForIds(userIds: string[], now = Date.now()): Promise<void> {
   const ids = Array.from(new Set(userIds.map((id) => String(id || '').trim()).filter(Boolean)));
-  for (const id of ids) {
-    const customer = inMemoryCustomers.get(id);
-    if (customer) {
-      const deadline = toMillis(customer.human_pause_until);
-      if (!Number.isFinite(deadline) || deadline <= now) {
-        customer.human_pause_until = undefined;
-        customer.human_takeover = false;
-      }
-    }
-  }
   if (databaseState.dbPool && ids.length) {
     try {
       await databaseState.dbPool.query(
@@ -126,12 +121,27 @@ export async function clearExpiredHumanPauseForIds(userIds: string[], now = Date
       console.error('[Human Pause] Could not clear expired customer pause:', error?.message);
     }
   }
+  // Re-read RAM after the await: a concurrent admin message may have extended
+  // the deadline while the database cleanup was running.
+  for (const id of ids) {
+    const customer = inMemoryCustomers.get(id);
+    if (!customer) continue;
+    const deadline = toMillis(customer.human_pause_until);
+    if (!Number.isFinite(deadline) || deadline <= now) {
+      if (Number.isFinite(deadline) || customer.human_takeover) {
+        console.info(`[HUMAN_PAUSE_EXPIRED] customer=${id} deadline=${Number.isFinite(deadline) ? new Date(deadline).toISOString() : 'unknown'}`);
+      }
+      customer.human_pause_until = undefined;
+      customer.human_takeover = false;
+    }
+  }
 }
 
 export async function clearExpiredHumanPauses(now = Date.now()): Promise<void> {
   for (const customer of inMemoryCustomers.values()) {
     const deadline = toMillis(customer.human_pause_until);
     if (Number.isFinite(deadline) && deadline <= now) {
+      console.info(`[HUMAN_PAUSE_EXPIRED] customer=${customer.user_id} deadline=${new Date(deadline).toISOString()}`);
       customer.human_pause_until = undefined;
       customer.human_takeover = false;
     }

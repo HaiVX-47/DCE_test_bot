@@ -325,7 +325,11 @@ export async function handleCustomerZaloWorkflow(input: {
   chatSessionId?: string;
   messageText: string;
   skipZaloSend?: boolean;
+  shouldContinue?: () => Promise<boolean>;
 }): Promise<OrchestrationResult> {
+  const mayContinue = async () => !input.shouldContinue || await input.shouldContinue();
+  const suppressed = (): OrchestrationResult => ({ handled: true, status: 'HUMAN_PAUSE_SUPERSEDED' as any, customerMessage: '' });
+  if (!await mayContinue()) return suppressed();
   if (/^(?:đổi dịch vụ|chọn lại dịch vụ|menu|tạo đơn mới|đơn mới|reset)$/iu.test(input.messageText.trim())) {
     return { handled: false };
   }
@@ -361,6 +365,7 @@ export async function handleCustomerZaloWorkflow(input: {
       form: orderToFormData(order),
       existingAdditionalInfo: order.quoteNote || '',
     });
+    if (!await mayContinue()) return suppressed();
 
     await updateOrderWorkflow(order, {
       workflowState: nextState,
@@ -369,6 +374,7 @@ export async function handleCustomerZaloWorkflow(input: {
       additionalInfo: res.updated_additional_info || input.messageText,
       status: 'quoting',
     });
+    if (!await mayContinue()) return suppressed();
 
     const partnerMsg = `📝 [THÔNG TIN BỔ SUNG ĐƠN #${order.trackingCode}]\nKhách phản hồi: ${res.translated_to_staff || input.messageText}\nNhờ anh/chị xem và báo giá giúp em ạ!`;
     await dispatchMessageToPartner({
@@ -404,6 +410,7 @@ export async function handleCustomerZaloWorkflow(input: {
       form: orderToFormData(order),
       history,
     });
+    if (!await mayContinue()) return suppressed();
 
     // Tool 1: one clear refusal applies a deterministic 10% discount.
     if (quoteRes.decision === 'DECLINE' && !order.negotiationUsed) {
@@ -413,6 +420,7 @@ export async function handleCustomerZaloWorkflow(input: {
         const customerMessage =
           `Dạ em xin hỗ trợ anh/chị giảm 10% một lần ạ. ` +
           `Giá sau điều chỉnh còn ${formatVnd(discountedPrice)}. Anh/chị xem mức giá này có phù hợp không ạ?`;
+        if (!await mayContinue()) return suppressed();
         await updateOrderWorkflow(order, {
           estimatedPrice: discountedPrice,
           negotiationUsed: true,
@@ -435,6 +443,7 @@ export async function handleCustomerZaloWorkflow(input: {
       const customerMessage =
         `${buildPaymentLinkMessage(order.trackingCode, process.env.APP_URL || 'http://localhost:2700', order.estimatedPrice, false)}\n` +
         `Nếu anh/chị có thắc mắc thêm, vui lòng liên hệ ${opsPhone} để được hỗ trợ làm rõ ạ.`;
+      if (!await mayContinue()) return suppressed();
       await updateOrderWorkflow(order, {
         status: 'accepted',
         paymentMethod: 'vietqr',
@@ -465,6 +474,7 @@ export async function handleCustomerZaloWorkflow(input: {
     let opsNotified = false;
     if (!input.skipZaloSend && opsUserId) {
       try {
+        if (!await mayContinue()) return suppressed();
         const sendResult = await sendPostQuoteOpsNotice(opsUserId, opsMessage);
         opsNotified = sendResult.success;
         if (!opsNotified) console.error(`[Quote response] Ops notification failed for order ${order.trackingCode}`);
@@ -472,6 +482,7 @@ export async function handleCustomerZaloWorkflow(input: {
         console.error(`[Quote response] Ops notification failed for order ${order.trackingCode}:`, error);
       }
     }
+    if (!await mayContinue()) return suppressed();
     await updateOrderWorkflow(order, {
       shippingInfo: {
         ...(order.shippingInfo || {}),
@@ -498,6 +509,7 @@ export async function handleCustomerZaloWorkflow(input: {
   // Post-Quote 4-Step Collection
   if (state === 'COLLECTING_RECIPIENT_PHONE') {
     const phoneRes = await extractPhoneNumber({ message: input.messageText, phoneRole: 'recipient' });
+    if (!await mayContinue()) return suppressed();
     if (!phoneRes.is_valid || !phoneRes.phone_number) {
       return {
         handled: true,
@@ -526,6 +538,7 @@ export async function handleCustomerZaloWorkflow(input: {
 
   if (state === 'COLLECTING_SENDER_PHONE') {
     const phoneRes = await extractPhoneNumber({ message: input.messageText, phoneRole: 'sender' });
+    if (!await mayContinue()) return suppressed();
     if (!phoneRes.is_valid || !phoneRes.phone_number) {
       return {
         handled: true,
@@ -555,6 +568,7 @@ export async function handleCustomerZaloWorkflow(input: {
 
   if (state === 'COLLECTING_PAYMENT_PARTY') {
     const partyRes = await extractPaymentParty({ message: input.messageText });
+    if (!await mayContinue()) return suppressed();
     if (!partyRes.is_valid || !partyRes.payment_party) {
       return {
         handled: true,
@@ -579,6 +593,7 @@ export async function handleCustomerZaloWorkflow(input: {
 
   if (state === 'COLLECTING_PAYMENT_TIME') {
     const timeRes = await extractPaymentTime({ message: input.messageText });
+    if (!await mayContinue()) return suppressed();
     if (!timeRes.is_valid || !timeRes.payment_time) {
       return {
         handled: true,
@@ -611,6 +626,7 @@ export async function handleCustomerZaloWorkflow(input: {
       `• Thanh toán: ${order.paymentParty || 'Chưa rõ'} (${timeRes.payment_time})\n` +
       `👉 Anh/chị nhắn lại giúp em **SĐT Tài xế** nhận đơn này nhé!`;
 
+    if (!await mayContinue()) return suppressed();
     await dispatchMessageToPartner({
       tier: targetTier,
       trackingCode: order.trackingCode,

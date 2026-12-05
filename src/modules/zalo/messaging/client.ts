@@ -5,13 +5,19 @@ import { markBotSentMessage } from './outbound-tracking';
 import { getHumanPauseUntil } from '../../../chatbot/conversation/handover/pause';
 
 export type ZaloSendPurpose = 'AI_REPLY' | 'AI_FOLLOW_UP' | 'AI_PAUSE_NOTICE' | 'TEST_CONTROL' | 'MANUAL_CRM' | 'BUSINESS_NOTIFICATION';
-const PAUSE_GUARDED_PURPOSES = new Set<ZaloSendPurpose>(['AI_REPLY', 'AI_FOLLOW_UP', 'AI_PAUSE_NOTICE']);
+async function activeHumanPause(userId: string): Promise<number | undefined> {
+  const pauseUntil = await getHumanPauseUntil(getLinkedZaloIds(userId));
+  return pauseUntil && pauseUntil > Date.now() ? pauseUntil : undefined;
+}
 
 export async function canSendByPurpose(userId: string, purpose: ZaloSendPurpose): Promise<boolean> {
-  if (!canSendZaloOA(userId)) return false;
-  if (!PAUSE_GUARDED_PURPOSES.has(purpose)) return true;
-  const pauseUntil = await getHumanPauseUntil(getLinkedZaloIds(userId));
-  return !pauseUntil || pauseUntil <= Date.now();
+  // MANUAL_CRM is an intentional staff action from the CRM. All other purposes
+  // are automated and must be suppressed during human handover, including
+  // test-control and business/booking notifications.
+  if (purpose !== 'MANUAL_CRM' && await activeHumanPause(userId)) {
+    return false;
+  }
+  return canSendZaloOA(userId);
 }
 
 // The only HTTP transport for Zalo OA customer-service text messages.
@@ -25,7 +31,14 @@ async function postText(authToken: string, userId: string, text: string): Promis
 
 export async function sendZaloOATextRequest(authToken: string, userId: string, text: string, purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION'): Promise<Response> {
   // Check on every request, including retries after token refresh.
-  if (!(await canSendByPurpose(userId, purpose))) throw new Error('ZALO_OA_SEND_BLOCKED');
+  if (purpose !== 'MANUAL_CRM') {
+    const pauseUntil = await activeHumanPause(userId);
+    if (pauseUntil) {
+      console.info(`[HUMAN_PAUSE_SEND_BLOCKED] customer=${userId} purpose=${purpose} until=${new Date(pauseUntil).toISOString()}`);
+      throw new Error('ZALO_HUMAN_PAUSE_BLOCKED');
+    }
+  }
+  if (!canSendZaloOA(userId)) throw new Error('ZALO_OA_SEND_BLOCKED');
   const response = await postText(authToken, userId, text);
   if (response.ok) {
     try {

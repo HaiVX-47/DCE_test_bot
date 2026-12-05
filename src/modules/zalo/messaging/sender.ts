@@ -56,6 +56,10 @@ export async function sendZaloOAReplyWithMeta(
       return { success: false };
     }
   } catch (err: any) {
+    if (err?.message === 'ZALO_HUMAN_PAUSE_BLOCKED') {
+      console.info(`[HUMAN_PAUSE_SKIP] stage=BEFORE_SEND customer=${userId} purpose=${purpose}`);
+      return { success: false };
+    }
     if (err?.message === 'ZALO_OA_SEND_BLOCKED') {
       console.info(`[HUMAN_PAUSE_SKIP] stage=BEFORE_SEND customer=${userId} purpose=${purpose}`);
       return { success: false };

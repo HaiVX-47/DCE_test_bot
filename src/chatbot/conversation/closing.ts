@@ -7,7 +7,8 @@ import { paymentState } from '../../modules/payment/state';
 import { supplierState } from '../../modules/supplier/state';
 
 // Order closing and payment orchestration
-export async function handleCustomerClosingWorkflow(userId: string, userText: string): Promise<string | null> {
+export async function handleCustomerClosingWorkflow(userId: string, userText: string, shouldContinue?: () => Promise<boolean>): Promise<string | null> {
+  if (shouldContinue && !await shouldContinue()) return null;
   const t = userText.trim().toLowerCase();
   const activeOrder = inMemoryOrders.find(
     (o) =>
@@ -23,7 +24,9 @@ export async function handleCustomerClosingWorkflow(userId: string, userText: st
 
   // 1. Khách chọn thanh toán COD / Tiền mặt
   if (activeOrder.status === 'confirmed' && /^(?:cod|tiền\s*mặt|tien\s*mat|thu\s*hộ|trả\s*sau)/i.test(t)) {
-    const res = await completeOrderPaymentAndDispatch({ codeOrSuffix: activeOrder.trackingCode, method: 'cod' });
+    if (shouldContinue && !await shouldContinue()) return null;
+    const res = await completeOrderPaymentAndDispatch({ codeOrSuffix: activeOrder.trackingCode, method: 'cod', shouldContinue });
+    if (shouldContinue && !await shouldContinue()) return null;
     if (res.success && res.dispatchText) {
       return `Dạ em đã ghi nhận hình thức thanh toán **COD (Tiền mặt)** cho đơn ${activeOrder.trackingCode} rồi ạ!\n\n${res.dispatchText}`;
     }
@@ -36,6 +39,7 @@ export async function handleCustomerClosingWorkflow(userId: string, userText: st
 
   // 3. Khách đồng ý / Chốt đơn (khi đơn đang ở trạng thái quoted hoặc created có giá)
   if (/^(?:đồng\s*ý|chốt\s*đơn|ok\s*chốt|chốt\s*nhé|ok\s*em|lên\s*đơn\s*đi|xác\s*nhận\s*đơn)/i.test(t) && activeOrder.status !== 'confirmed') {
+    if (shouldContinue && !await shouldContinue()) return null;
     activeOrder.status = 'confirmed';
     if (databaseState.dbPool) {
       databaseState.dbPool.query(`UPDATE shipping_orders SET status = 'confirmed' WHERE tracking_code = $1`, [activeOrder.trackingCode]).catch(() => {});
@@ -45,6 +49,7 @@ export async function handleCustomerClosingWorkflow(userId: string, userText: st
 
   // 4. Khách chê đắt / Thương lượng giá -> Áp dụng CTKM giảm 10% lần 1, lần 2 chuyển CSKH
   if (/(?:đắt|mắc|giá\s*cao|giảm\s*giá|bớt\s*(?:đi|chút|không)|thương\s*lượng|ưu\s*đãi)/i.test(t)) {
+    if (shouldContinue && !await shouldContinue()) return null;
     if (!activeOrder.negotiationUsed) {
       const discountedPrice = Math.round((activeOrder.estimatedPrice * 0.9) / 1000) * 1000;
       activeOrder.estimatedPrice = discountedPrice;

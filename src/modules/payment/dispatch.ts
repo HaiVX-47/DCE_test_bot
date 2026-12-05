@@ -12,16 +12,21 @@ export async function completeOrderPaymentAndDispatch(params: {
   codeOrSuffix: string;
   method: 'vietqr' | 'cod';
   paymentRef?: string;
+  shouldContinue?: () => Promise<boolean>;
 }): Promise<{
   success: boolean;
   order?: OrderRecordDB;
   dispatchText?: string;
   error?: string;
 }> {
-  const order = await findOrderByTrackingCodeOrSuffix(params.codeOrSuffix);
-  if (!order) {
+  const foundOrder = await findOrderByTrackingCodeOrSuffix(params.codeOrSuffix);
+  if (!foundOrder) {
     return { success: false, error: `Không tìm thấy đơn hàng ${params.codeOrSuffix}` };
   }
+  if (params.shouldContinue && !await params.shouldContinue()) {
+    return { success: false, error: 'HUMAN_PAUSE_SUPERSEDED' };
+  }
+  const order = { ...foundOrder };
 
   const isPaid = params.method === 'vietqr';
   order.status = 'dispatched';
@@ -29,9 +34,6 @@ export async function completeOrderPaymentAndDispatch(params: {
   order.paymentStatus = isPaid ? 'paid' : 'cod_pending';
   order.paidAt = isPaid ? new Date().toISOString() : undefined;
   order.paymentRef = params.paymentRef || (isPaid ? `VQR-${Date.now().toString().slice(-6)}` : undefined);
-
-  const idx = inMemoryOrders.findIndex((o) => o.id === order.id);
-  if (idx >= 0) inMemoryOrders[idx] = order;
 
   if (databaseState.dbPool) {
     try {
@@ -49,6 +51,13 @@ export async function completeOrderPaymentAndDispatch(params: {
       console.error('[Payment/Dispatch] DB update failed:', e?.message);
     }
   }
+
+  if (params.shouldContinue && !await params.shouldContinue()) {
+    return { success: false, order, error: 'HUMAN_PAUSE_SUPERSEDED' };
+  }
+
+  const idx = inMemoryOrders.findIndex((o) => o.id === order.id);
+  if (idx >= 0) inMemoryOrders[idx] = order;
 
   const dispatchText = generateDispatchOrderText(order);
 
