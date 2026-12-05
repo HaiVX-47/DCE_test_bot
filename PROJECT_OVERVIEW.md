@@ -117,9 +117,10 @@ Schema được quản lý tập trung tại [`src/database/migrations/001_expre
 
 ---
 
-## 6. CƠ CHẾ PHỐI HỢP NGƯỜI THẬT (HUMAN-IN-THE-LOOP 24H)
+## 6. CƠ CHẾ HUMAN HANDOVER (PAUSE 30 PHÚT)
 
-1. **Dừng AI tự động trong 24h khi Ops tham gia**: Bất kỳ khi nào nhân viên gửi tin từ app Zalo OA (`oa_send_*`, ngoại trừ echo tin bot vừa gửi) hoặc qua giao diện Web CRM, hệ thống bật `humanTakeover = true` trên toàn bộ các ID Zalo liên kết (`user_id_by_app`, `sender.id`, `recipient.id`) cho trọn phiên 24h hiện tại.
-2. **Bật lại AI thủ công**: Nhắn `#bot` hoặc `#ai` trong cuộc chat OA, hoặc bấm nút **"Đang dừng AI (Bật lại AI)"** trong `CrmModal` trên Web UI.
-3. **Tự reset sang phiên mới sau 24h**: Quá mốc 24h cố định tính từ lúc mở phiên (`CHAT_SESSION_TTL_MS = 24h`), tin nhắn tiếp theo của khách tự động mở một `sessionId` mới (`CHAT-DDMM-XXXX`) và trả quyền tiếp nhận lại cho AI.
-4. **Điều phối Live & Simulator**: Nhân viên có thể mở **Điều phối Live** trên Web UI để theo dõi 15 trạng thái từng đơn hoặc gửi thao tác trực tiếp dưới vai trò `DCE`, `CSĐT` hoặc `CUSTOMER`.
+1. **Nhận diện nguồn webhook**: `classifyZaloEvent()` phân biệt `CUSTOMER`, `OA_ADMIN`, `OA_API_OR_UNKNOWN`, `STATUS_EVENT` và `UNKNOWN`. Chỉ sự kiện `oa_send_*` có `sender.admin_id` khác rỗng/`0` mới có thể là tin nhân viên. Direct webhook cần chữ ký `X-ZEvent-Signature` hợp lệ; endpoint relay chỉ tin payload sau khi Bearer secret được xác thực.
+2. **Pause theo khách**: Tin nhân viên bật `human_pause_until` trong 30 phút trên mọi alias khách hợp lệ. Hoạt động mới của khách hoặc nhân viên gia hạn 30 phút từ thời điểm mới nhất. Deadline PostgreSQL là nguồn khôi phục sau restart; CRM send bật pause trực tiếp. Hết phiên chat 24h không xóa deadline Human Pause.
+3. **Trong lúc pause**: Tin khách được lưu CRM nhưng không tăng AI message count, không cập nhật shippingInfo qua AI, không gọi LLM và không gửi phản hồi AI. Spam pause, giới hạn 20 tin, Test Unlock và OA Live vẫn là các cơ chế độc lập.
+4. **Chống race và gửi nhầm**: Controller kiểm tra trước AI và trước gửi; Human Handover tăng generation để loại kết quả đang chạy. Lớp gửi chặn `AI_REPLY`, `AI_FOLLOW_UP`, `AI_PAUSE_NOTICE` theo deadline. `TEST_CONTROL`, `MANUAL_CRM` và `BUSINESS_NOTIFICATION` giữ mục đích riêng; Test Unlock không xóa Human Pause.
+5. **Relay**: Production chỉ chuyển tiếp nguyên payload tới Test Bot khi relay được cấu hình; Test Bot xác thực Bearer và là nơi sở hữu session/pause. Direct Mode xử lý tại chính project nhận webhook. Không dùng chung giả định PostgreSQL giữa hai bot.

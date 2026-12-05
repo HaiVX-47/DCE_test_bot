@@ -23,7 +23,7 @@ Hệ thống AI Agent CSKH và **Master Multi-Agent Logistics Orchestrator** cho
 ### 2. Phiên Chat Cố Định 24 Giờ & Handover Chính Xác
 - Mỗi khách hàng được cấp một **Mã phiên cố định 24h (`CHAT-DDMM-XXXX`)** tính từ tin nhắn mở đầu phiên ([`src/chatbot/conversation/service.ts`](src/chatbot/conversation/service.ts)).
 - **Đồng bộ Zalo ID Alias**: Tự động liên kết hai chiều `user_id_by_app <-> sender.id / recipient.id` ([`src/modules/zalo/messaging/outbound-tracking.ts`](src/modules/zalo/messaging/outbound-tracking.ts)).
-- **Human Handover 24h**: Khi nhân viên Ops nhắn trên app Zalo OA (`oa_send_*`) hoặc qua CRM Web, AI **dừng hoàn toàn suốt phiên 24h** (chỉ mở lại khi sang phiên mới sau 24h hoặc nhân viên nhắn `#bot` / `#ai` hoặc bấm nút trên CRM).
+- **Human Handover 30 phút**: Tin nhắn OA đã xác thực có `sender.admin_id`, tin CRM gửi tay hoặc tin khách trong thời gian tiếp quản đặt/gia hạn deadline `human_pause_until` thêm 30 phút. Human Pause độc lập phiên chat cố định 24h; chỉ nút bật lại AI trên CRM xóa pause sớm.
 
 ### 3. Điều Phối Báo Giá 2 Cấp (`DCE Ops` $\rightarrow$ `CSĐT`) & Tự Động `+30% Margin`
 - **Tuyến có trong Bảng giá chuẩn (`standard_price_routes`)**: Tự động tính trọng lượng quy đổi thể tích, phụ phí và báo giá `+30% Margin` ngay lập tức ([`src/modules/pricing/engine.ts`](src/modules/pricing/engine.ts)).
@@ -197,3 +197,10 @@ npm start
 - 🗺️ **[ROADMAP_AUTOMATION.md](ROADMAP_AUTOMATION.md)**: Sơ đồ luồng End-to-End 2 cấp (`DCE -> CSĐT`) & Lộ trình triển khai các pha tiếp theo.
 - 📞 **[ASTERISK_INTEGRATION.md](ASTERISK_INTEGRATION.md)**: Hướng dẫn cấu hình Dialplan Asterisk VoIP $\rightarrow$ Zalo OA (theo phiên 24h) & ZNS Template.
 - 📊 **[DELIVERY_GUIDE_AND_TRACKER.md](DELIVERY_GUIDE_AND_TRACKER.md)**: Bản tóm tắt vận hành cho Biz Owner & Master Tracker tiến độ (đồng bộ với Google Sheet).
+
+## Human Handover
+
+- Pause AI theo từng khách trong **30 phút kể từ hoạt động gần nhất** của nhân viên hoặc khách; deadline `crm_customers.human_pause_until` tồn tại độc lập với phiên chat 24 giờ.
+- Chỉ `oa_send_*` có `sender.admin_id` hợp lệ mới được phân loại là nhân viên. Direct webhook kiểm tra `X-ZEvent-Signature`; webhook relay chỉ được tin sau khi Bearer secret hợp lệ. `oa_send_*` thiếu admin ID là API/Unknown và không kích hoạt pause.
+- Trong khi pause, tin khách vẫn lưu CRM nhưng không tăng bộ đếm AI, gọi Gemini/Qwen hoặc gửi phản hồi tự động. Gửi qua CRM và thông báo nghiệp vụ vẫn có policy riêng; `#test` không tự xóa pause.
+- Khi Production ở Relay Mode, Production chỉ chuyển tiếp nguyên payload; Test Bot xác thực relay và sở hữu trạng thái hội thoại. Không deploy/restart production tự động từ thay đổi mã nguồn này.

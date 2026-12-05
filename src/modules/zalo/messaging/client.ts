@@ -1,6 +1,18 @@
 import { liveZalo } from '../../../config/env';
 import { canSendZaloOA } from './policy';
+import { getLinkedZaloIds } from './outbound-tracking';
 import { markBotSentMessage } from './outbound-tracking';
+import { getHumanPauseUntil } from '../../../chatbot/conversation/handover/pause';
+
+export type ZaloSendPurpose = 'AI_REPLY' | 'AI_FOLLOW_UP' | 'AI_PAUSE_NOTICE' | 'TEST_CONTROL' | 'MANUAL_CRM' | 'BUSINESS_NOTIFICATION';
+const PAUSE_GUARDED_PURPOSES = new Set<ZaloSendPurpose>(['AI_REPLY', 'AI_FOLLOW_UP', 'AI_PAUSE_NOTICE']);
+
+export async function canSendByPurpose(userId: string, purpose: ZaloSendPurpose): Promise<boolean> {
+  if (!canSendZaloOA(userId)) return false;
+  if (!PAUSE_GUARDED_PURPOSES.has(purpose)) return true;
+  const pauseUntil = await getHumanPauseUntil(getLinkedZaloIds(userId));
+  return !pauseUntil || pauseUntil <= Date.now();
+}
 
 // The only HTTP transport for Zalo OA customer-service text messages.
 async function postText(authToken: string, userId: string, text: string): Promise<Response> {
@@ -11,11 +23,17 @@ async function postText(authToken: string, userId: string, text: string): Promis
   });
 }
 
-export async function sendZaloOATextRequest(authToken: string, userId: string, text: string): Promise<Response> {
+export async function sendZaloOATextRequest(authToken: string, userId: string, text: string, purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION'): Promise<Response> {
   // Check on every request, including retries after token refresh.
-  if (!canSendZaloOA(userId)) throw new Error('ZALO_OA_SEND_BLOCKED');
-  markBotSentMessage(userId, text);
-  return postText(authToken, userId, text);
+  if (!(await canSendByPurpose(userId, purpose))) throw new Error('ZALO_OA_SEND_BLOCKED');
+  const response = await postText(authToken, userId, text);
+  if (response.ok) {
+    try {
+      const payload = await response.clone().json();
+      if (payload?.error === 0) markBotSentMessage(userId, text);
+    } catch { /* sender handles response parsing and reports its own error */ }
+  }
+  return response;
 }
 
 // Legacy status probe. Fixed recipient and payload; never accepts customer IDs.

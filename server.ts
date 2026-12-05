@@ -40,7 +40,10 @@ async function main() {
   app.set('case sensitive routing', true);
   // Public access is disabled by default. Authentication before all routes in live mode.
   app.use(accessGuard);
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({
+    limit: '25mb',
+    verify: (req, _res, buffer) => { (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buffer); },
+  }));
   for (const router of [systemRouter, chatRouter, playgroundRouter, sandboxRouter,
     zaloRouter, messageRouter, customerRouter, bookingRouter, pricingRouter,
     supplierRouter, paymentRouter, asteriskRouter, dbRouter, passengerTransportRouter, cargoTransportRouter]) app.use(router);

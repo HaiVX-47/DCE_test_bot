@@ -119,18 +119,11 @@ async function sendToOrderCustomer(
     const res = await sendOrderCustomerMessage(order.zaloUserId, text);
     ok = res.success;
   }
-  const sess = zaloUserSessions.get(order.zaloUserId);
-  if (sess && Array.isArray(sess.history)) {
-    sess.history.push({ role: 'model', content: text });
+  if (ok) {
+    const sess = zaloUserSessions.get(order.zaloUserId);
+    if (sess && Array.isArray(sess.history)) sess.history.push({ role: 'model', content: text });
+    await recordCrmInteraction(order.zaloUserId, 'bot', text, order.shippingInfo, 'ShipBot AI CSKH', order.chatSessionId);
   }
-  await recordCrmInteraction(
-    order.zaloUserId,
-    'bot',
-    text,
-    order.shippingInfo,
-    'ShipBot AI CSKH',
-    order.chatSessionId
-  );
   return ok;
 }
 
