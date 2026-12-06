@@ -63,7 +63,7 @@ test('production configuration warns when ADMIN_PASSCODE is absent without loggi
 test('environment template includes the explicit test-user allowlist and safe live defaults', () => {
   const content = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
   const keys = [...content.matchAll(/^([A-Z_]+)=/gm)].map(match => match[1]);
-  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ADMIN_PASSCODE', 'ZALO_TEST_ALLOWED_USER_IDS', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_OA_ACCESS_TOKEN', 'ZALO_REFRESH_TOKEN']);
+  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ADMIN_PASSCODE', 'ZALO_TEST_ALLOWED_USER_IDS', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_OA_ACCESS_TOKEN', 'ZALO_REFRESH_TOKEN', 'ZALO_WEBHOOK_RELAY_ONLY', 'ZALO_WEBHOOK_RELAY_SECRET']);
   assert.equal(databaseEnabled, Boolean(process.env.DATABASE_URL?.trim()));
   assert.equal(runtime.zalo.live, false);
   assert.equal(runtime.zalo.refresh, false);

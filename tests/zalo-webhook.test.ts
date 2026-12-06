@@ -30,7 +30,7 @@ async function withWebhook<T>(run: (base: string) => Promise<T>, options: Parame
   app.use(express.json({
     verify: (req, _res, buffer) => { (req as express.Request & { rawBody?: Buffer }).rawBody = Buffer.from(buffer); },
   }));
-  app.use(createZaloWebhookRouter({ appId: () => APP_ID, appSecret: () => APP_SECRET, ...options }));
+  app.use(createZaloWebhookRouter({ appId: () => APP_ID, appSecret: () => APP_SECRET, relayOnly: () => false, ...options }));
   app.use((_req, res) => res.status(404).json({ error: 'NOT_FOUND' }));
   const server = createServer(app);
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -52,6 +52,17 @@ async function postEvent(base: string, event: Record<string, unknown>, signature
       ...(signatureOverride === undefined ? { 'x-zevent-signature': signature } : signatureOverride ? { 'x-zevent-signature': signatureOverride } : {}),
     },
     body,
+  });
+}
+
+async function postRelayEvent(base: string, event: unknown, secret = 'relay-test-secret') {
+  return fetch(`${base}/api/internal/zalo/webhook`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      ...(secret ? { authorization: `Bearer ${secret}` } : {}),
+    },
+    body: JSON.stringify(event),
   });
 }
 
@@ -176,16 +187,109 @@ test('webhook receiving remains enabled with OA outbound live switch disabled', 
   assert.equal(dispatched, true);
 });
 
-test('the old internal relay endpoint is no longer registered', async () => {
+test('internal relay validates Bearer secret and App ID before authenticated dispatch', async () => {
+  let dispatched: unknown;
+  let authenticated = false;
+  let finish!: () => void;
+  const received = new Promise<void>((resolve) => { finish = resolve; });
+  const event = {
+    event_name: 'oa_send_text', app_id: APP_ID, timestamp: String(Date.now()),
+    sender: { id: 'oa-id', admin_id: 'staff-1' }, recipient: { id: 'customer-1' },
+    user_id_by_app: 'customer-1', message: { msg_id: 'relay-msg-1', text: 'Ops message' },
+  };
   await withWebhook(async (base) => {
-    const response = await fetch(`${base}/api/internal/zalo/webhook`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
-    });
-    assert.equal(response.status, 404);
+    const response = await postRelayEvent(base, event);
+    assert.equal(response.status, 202);
+    assert.deepEqual(await response.json(), { accepted: true });
+    await received;
+  }, {
+    relaySecret: () => 'relay-test-secret',
+    processEvent: (payload, auth) => { dispatched = payload; authenticated = auth.authenticated; finish(); },
   });
+  assert.deepEqual(dispatched, event);
+  assert.equal(authenticated, true);
 });
 
-test('Compose uses its default app/PostgreSQL network and deploy no longer creates the relay network', async () => {
+test('internal relay rejects missing configuration, bad secret, bad payload, and wrong App ID', async () => {
+  let dispatched = 0;
+  const event = { app_id: APP_ID, event_name: 'user_send_text', timestamp: String(Date.now()) };
+  await withWebhook(async (base) => {
+    assert.equal((await postRelayEvent(base, event, 'wrong-secret')).status, 401);
+    assert.equal((await postRelayEvent(base, event, '')).status, 401);
+    assert.equal((await postRelayEvent(base, [])).status, 400);
+    assert.equal((await postRelayEvent(base, { ...event, app_id: 'wrong-app' })).status, 403);
+  }, { relaySecret: () => 'relay-test-secret', processEvent: () => { dispatched++; } });
+  await withWebhook(async (base) => {
+    assert.equal((await postRelayEvent(base, event)).status, 503);
+  }, { relaySecret: () => '', processEvent: () => { dispatched++; } });
+  assert.equal(dispatched, 0);
+});
+
+test('Relay Only returns HTTP 410 for direct POST while signed direct mode remains available when disabled', async () => {
+  const event = { app_id: APP_ID, event_name: 'user_send_text', timestamp: String(Date.now()) };
+  let relayOnlyDispatches = 0;
+  await withWebhook(async (base) => {
+    assert.equal((await postEvent(base, event)).status, 410);
+  }, { relayOnly: () => true, processEvent: () => { relayOnlyDispatches++; } });
+  assert.equal(relayOnlyDispatches, 0);
+
+  let directDispatched = false;
+  await withWebhook(async (base) => {
+    assert.equal((await postEvent(base, event)).status, 200);
+  }, { relayOnly: () => false, processEvent: () => { directDispatched = true; } });
+  await waitFor(() => directDispatched);
+});
+
+test('relayed Ops messages reach the shared Human Handover controller', async () => {
+  const customerId = `relay-handover-${Date.now()}`;
+  const event = {
+    app_id: APP_ID, event_name: 'oa_send_text', timestamp: String(Date.now()),
+    sender: { id: 'test-oa', admin_id: 'staff-relay-1' }, recipient: { id: customerId },
+    message: { msg_id: `relay-staff-${customerId}`, text: 'Nhân viên đang tiếp quản' },
+  };
+  await withWebhook(async (base) => {
+    assert.equal((await postRelayEvent(base, event)).status, 202);
+    await waitFor(async () => Boolean(await getHumanPauseUntil([customerId])));
+  }, { relaySecret: () => 'relay-test-secret', relayOnly: () => true });
+  assert.equal(zaloUserSessions.get(customerId)?.humanTakeover, true);
+  await clearHumanPause([customerId]);
+  zaloUserSessions.delete(customerId);
+  inMemoryCustomers.delete(customerId);
+});
+
+test('relayed #test obeys allowlist and duplicate message IDs stay deduplicated', async () => {
+  const customerId = `relay-dedupe-${Date.now()}`;
+  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
+  process.env.ZALO_TEST_ALLOWED_USER_IDS = customerId;
+  const event = {
+    app_id: APP_ID, event_name: 'user_send_text', timestamp: String(Date.now()),
+    sender: { id: customerId }, user_id_by_app: customerId,
+    recipient: { id: 'test-oa' }, message: { msg_id: `relay-test-${customerId}`, text: '#test' },
+  };
+  try {
+    await withWebhook(async (base) => {
+      assert.equal((await postRelayEvent(base, event)).status, 202);
+      await waitFor(() => hasTestSendUnlock(customerId));
+      const endEvent = {
+        ...event, timestamp: String(Date.now()),
+        message: { msg_id: `relay-endtest-${customerId}`, text: '#endtest' },
+      };
+      assert.equal((await postRelayEvent(base, endEvent)).status, 202);
+      await waitFor(() => !hasTestSendUnlock(customerId));
+      assert.equal((await postRelayEvent(base, event)).status, 202);
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      assert.equal(hasTestSendUnlock(customerId), false);
+    }, { relaySecret: () => 'relay-test-secret', relayOnly: () => true });
+  } finally {
+    revokeTestSendUnlock([customerId]);
+    zaloUserSessions.delete(customerId);
+    inMemoryCustomers.delete(customerId);
+    if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
+    else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
+  }
+});
+
+test('Compose attaches only the app to the shared relay network and deploy ensures that network exists', async () => {
   const compose = await readFile(new URL('../docker-compose.yml', import.meta.url), 'utf8');
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
   assert.match(compose, /"2701:2700"/u);
@@ -199,11 +303,18 @@ test('Compose uses its default app/PostgreSQL network and deploy no longer creat
   assert.match(compose, /ZALO_OA_ACCESS_TOKEN: \$\{ZALO_OA_ACCESS_TOKEN:-\}/u);
   assert.match(compose, /ZALO_REFRESH_TOKEN: \$\{ZALO_REFRESH_TOKEN:-\}/u);
   assert.match(compose, /ZALO_TEST_ALLOWED_USER_IDS: \$\{ZALO_TEST_ALLOWED_USER_IDS:-\}/u);
-  assert.doesNotMatch(compose, /dce-webhook-relay|ZALO_WEBHOOK_RELAY/u);
-  assert.doesNotMatch(deploy, /dce-webhook-relay|docker network create/u);
+  assert.match(compose, /ZALO_WEBHOOK_RELAY_SECRET: \$\{ZALO_WEBHOOK_RELAY_SECRET:-\}/u);
+  assert.match(compose, /ZALO_WEBHOOK_RELAY_ONLY: \$\{ZALO_WEBHOOK_RELAY_ONLY:-true\}/u);
+  assert.match(compose, /dce-test-bot-relay/u);
+  assert.match(compose, /external: true[\s\S]*?name: dce-webhook-relay/u);
+  const postgresConfig = compose.split('  app:')[0];
+  assert.doesNotMatch(postgresConfig, /dce-webhook-relay/u);
+  assert.match(deploy, /docker network inspect dce-webhook-relay/u);
+  assert.match(deploy, /docker network create dce-webhook-relay/u);
   assert.match(deploy, /cd ~\/dichung-ai-stack\/DCE_test_bot[\s\S]*?\[ ! -f \.env \]/u);
   assert.match(deploy, /ADMIN_PASSCODE: MISSING/u);
   assert.match(deploy, /ADMIN_PASSCODE: CONFIGURED/u);
+  assert.match(deploy, /RELAY_SECRET: MISSING/u);
   assert.doesNotMatch(deploy, /cp\s+.*\.env|scp\s+.*\.env/u);
 });
 

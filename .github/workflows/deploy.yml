@@ -89,6 +89,10 @@ jobs:
             else
               COMPOSE="docker-compose -p dce-test"
             fi
+            if ! docker network inspect dce-webhook-relay >/dev/null 2>&1; then
+              docker network create dce-webhook-relay >/dev/null 2>&1 \
+                || docker network inspect dce-webhook-relay >/dev/null
+            fi
             $COMPOSE up -d postgres
             $COMPOSE pull app
             $COMPOSE up -d --no-deps --no-build app
@@ -110,4 +114,14 @@ jobs:
               process.exit(1);
             }
             console.log("ADMIN_PASSCODE: CONFIGURED");
+            '
+            $COMPOSE exec -T app node -e '
+            if (
+              process.env.ZALO_WEBHOOK_RELAY_ONLY === "true" &&
+              !process.env.ZALO_WEBHOOK_RELAY_SECRET?.trim()
+            ) {
+              console.error("RELAY_SECRET: MISSING");
+              process.exit(1);
+            }
+            console.log("Relay configuration: OK");
             '
