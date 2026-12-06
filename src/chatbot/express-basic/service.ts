@@ -8,6 +8,7 @@ import { EXPRESS_BUSINESS_KNOWLEDGE } from './knowledge';
 import { EXPRESS_FORM_PATH, EXPRESS_REPLIES, getExpressFormBaseUrl, INTENT_PRIORITY, resolveIntentPriority } from './rules';
 import { validateAnalysis } from './validator';
 import { ensureFormToken, invalidateFormToken } from './session';
+import { createEmptyDraft } from './draft';
 import { processInformationExtraction } from './info/extraction';
 import { buildPublicQuoteHistory, getCurrentValidation, getValidCurrentQuote, isPriceInquiry, maybeGenerateQuote, toPublicQuote } from './pricing/service';
 import type { QuoteRecord } from './pricing/types';
@@ -23,8 +24,8 @@ function makeTrace(startedAt: number, intent: string | null, reply: string, step
   steps.push({ node: 'final', status: source === 'error' ? 'error' : 'ok', reason: traceReason || 'EXPRESS_BASIC_RESPONSE', detail: safeDetail({ architecture: 'EXPRESS_BASIC', intent, replySource, reply: redactFormToken(reply), ...metrics, elapsedMs }) });
   return { source, reason: traceReason || `EXPRESS_BASIC_${intent || 'ERROR'}`, architecture: 'EXPRESS_BASIC', ...(intent ? { intent } : {}), replySource, ...metrics, elapsedMs, steps };
 }
-function response(session: ExpressBasicSession, intent: ExpressBasicResponse['intent'], reply: string, formPath: string | null, startedAt: number, steps: AITraceStep[], source: AITrace['source'], validation?: ExpressBasicResponse['validation'], replySource: NonNullable<AITrace['replySource']> = source === 'rule_fallback' ? 'RULE_FALLBACK' : source === 'gemini' ? 'GEMINI' : 'RULE_BASE', traceReason?: string, metrics?: GeminiTraceMetrics, quote?: QuoteRecord | null, spamAssessment?: ExpressBasicResponse['spamAssessment']): ExpressBasicResponse {
-  return { architecture: 'EXPRESS_BASIC', intent, reply, formPath, formSent: session.formSent, closed: session.status === 'CLOSED', draft: session.draft, draftVersion: session.draftVersion, ...(validation ? { validation } : {}), ...(quote ? { quoteVersion: quote.quoteVersion, quote: toPublicQuote(quote) } : {}), ...(spamAssessment ? { spamAssessment } : {}), aiTrace: makeTrace(startedAt, intent, reply, steps, source, replySource, traceReason, metrics) };
+function response(session: ExpressBasicSession, intent: ExpressBasicResponse['intent'], reply: string, formPath: string | null, startedAt: number, steps: AITraceStep[], source: AITrace['source'], validation?: ExpressBasicResponse['validation'], replySource: NonNullable<AITrace['replySource']> = source === 'rule_fallback' ? 'RULE_FALLBACK' : source === 'gemini' ? 'GEMINI' : 'RULE_BASE', traceReason?: string, metrics?: GeminiTraceMetrics, quote?: QuoteRecord | null, spamAssessment?: ExpressBasicResponse['spamAssessment'], newOrder = false): ExpressBasicResponse {
+  return { architecture: 'EXPRESS_BASIC', intent, reply, formPath, formSent: session.formSent, closed: session.status === 'CLOSED', ...(newOrder ? { newOrder: true } : {}), draft: session.draft, draftVersion: session.draftVersion, ...(validation ? { validation } : {}), ...(quote ? { quoteVersion: quote.quoteVersion, quote: toPublicQuote(quote) } : {}), ...(spamAssessment ? { spamAssessment } : {}), aiTrace: makeTrace(startedAt, intent, reply, steps, source, replySource, traceReason, metrics) };
 }
 
 export interface ExpressBasicProcessOptions { channel?: 'WEB_TEST' | 'ZALO'; deferTokenRegistry?: boolean; shouldContinue?: () => Promise<boolean> | boolean }
@@ -33,9 +34,7 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
   const startedAt = Date.now();
   const steps: AITraceStep[] = [];
   steps.push({ node: 'express_basic', status: 'info', reason: session.owner.channel === 'ZALO' ? 'ZALO_SHARED_EXPRESS_BASIC' : 'WEB_TEST_EXPRESS_BASIC', detail: safeDetail({ sessionId: session.sessionId, owner: session.owner, status: session.status }) });
-  if (session.status === 'CLOSED') {
-    return { architecture: 'EXPRESS_BASIC', intent: null, reply: '', formPath: null, formSent: session.formSent, closed: true, suppressed: true, draft: session.draft, draftVersion: session.draftVersion };
-  }
+  let startedNewOrder = false;
   try {
     const stillCurrent = async (stage: string): Promise<void> => {
       if (options.shouldContinue && !await options.shouldContinue()) {
@@ -93,6 +92,24 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       return response(session, null, fallback, null, startedAt, steps, 'error', undefined, 'RULE_FALLBACK', 'INVALID_INTENT_OUTPUT', metrics);
     }
     const overridden = finalIntent !== analysis.intent;
+    if (session.status === 'CLOSED') {
+      if (finalIntent !== 'SERVICE_REQUEST' && finalIntent !== 'PROVIDE_INFO') {
+        steps.push({ node: 'express_session_closed', status: 'info', reason: 'CLOSED_ORDER_NOT_REOPENED', detail: safeDetail({ finalIntent }) });
+      } else {
+        session.formSent = false;
+        session.formToken = null;
+        session.draftVersion = 0;
+        session.status = 'ACTIVE';
+        session.draft = createEmptyDraft();
+        session.history = [];
+        session.quoteHistory = [];
+        session.pendingUpdateIssues = [];
+        session.quoteDelivery = {};
+        session.lastValidation = undefined;
+        startedNewOrder = true;
+        steps.push({ node: 'express_session_new_order', status: 'info', reason: 'CUSTOMER_STARTED_NEW_REQUEST_AFTER_STOP', detail: { previousSessionClosed: true } });
+      }
+    }
     const replyAllowed = finalIntent === 'INQUIRY' || finalIntent === 'SUPPORT' || finalIntent === 'STOP';
     const usableGeminiReply = replyAllowed && !overridden ? analysis.reply.trim() : '';
     const geminiReplyDiscarded = Boolean(analysis.reply.trim()) && (!replyAllowed || overridden);
@@ -159,7 +176,7 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
         break;
       }
       case 'INQUIRY': {
-        if (isPriceInquiry(message)) {
+        if (!overridden && analysis.inquiryTarget === 'CURRENT_QUOTE') {
           const quoteResult = maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: !currentQuote });
           steps.push(...quoteResult.traceSteps);
           quoteForResponse = quoteResult.quote;
@@ -215,7 +232,7 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
     steps.push({ node: 'session_update', status: 'ok', reason: 'RAM_ONLY_EXPERIMENT_SESSION_UPDATED', detail: { formSent: session.formSent, closed: session.status === 'CLOSED', draftVersion: session.draftVersion } });
     steps.push({ node: 'rule_base_reply', status: 'info', reason: `REPLY_SOURCE_${replySource}`, detail: safeDetail({ architecture: 'EXPRESS_BASIC', intent: finalIntent, replySource, reply: redactFormToken(reply) }) });
     await stillCurrent('BEFORE_SESSION_RESULT');
-    return response(session, finalIntent, reply, formPath, startedAt, steps, source, validation, replySource, undefined, metrics, quoteForResponse, analysis.spamAssessment);
+    return response(session, finalIntent, reply, formPath, startedAt, steps, source, validation, replySource, undefined, metrics, quoteForResponse, analysis.spamAssessment, startedNewOrder);
   } catch (error) {
     if (error instanceof Error && error.message === 'EXPRESS_BASIC_SUPERSEDED') {
       return { architecture: 'EXPRESS_BASIC', intent: null, reply: '', formPath: null, formSent: session.formSent, closed: session.status === 'CLOSED', suppressed: true, draft: session.draft, draftVersion: session.draftVersion, aiTrace: makeTrace(startedAt, null, '', steps, 'rule', 'RULE_BASE', 'HUMAN_HANDOVER_SUPERSEDED') };
@@ -235,6 +252,6 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       promptTokenCount: null,
       candidatesTokenCount: null,
       totalTokenCount: null,
-    });
+    }, null, undefined, startedNewOrder);
   }
 }

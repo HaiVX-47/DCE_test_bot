@@ -75,6 +75,10 @@ jobs:
           script: |
             set -e
             cd ~/dichung-ai-stack/DCE_test_bot
+            if [ ! -f .env ]; then
+              echo "[Deploy] Missing DCE_test_bot .env; refusing to deploy without its local configuration."
+              exit 1
+            fi
             git pull origin main
             # Thêm secret GHCR_READ_TOKEN nếu Docker image trên GHCR là private.
             if [ -n "${{ secrets.GHCR_READ_TOKEN }}" ]; then
@@ -88,9 +92,22 @@ jobs:
             $COMPOSE up -d postgres
             $COMPOSE pull app
             $COMPOSE up -d --no-deps --no-build app
+            healthy=0
             for attempt in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:2701/api/health >/dev/null; then exit 0; fi
+              if curl -fsS http://127.0.0.1:2701/api/health >/dev/null; then
+                healthy=1
+                break
+              fi
               sleep 2
             done
-            $COMPOSE logs --tail=100 app
-            exit 1
+            if [ "$healthy" -ne 1 ]; then
+              $COMPOSE logs --tail=100 app
+              exit 1
+            fi
+            $COMPOSE exec -T app node -e '
+            if (!process.env.ADMIN_PASSCODE?.trim()) {
+              console.error("ADMIN_PASSCODE: MISSING");
+              process.exit(1);
+            }
+            console.log("ADMIN_PASSCODE: CONFIGURED");
+            '

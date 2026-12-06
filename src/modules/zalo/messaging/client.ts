@@ -3,6 +3,7 @@ import { canSendZaloOA } from './policy';
 import { getLinkedZaloIds } from './outbound-tracking';
 import { markBotSentMessage } from './outbound-tracking';
 import { getHumanPauseUntil } from '../../../chatbot/conversation/handover/pause';
+import { isAutomatedConversationPaused } from '../../../chatbot/conversation/service';
 
 export type ZaloSendPurpose = 'AI_REPLY' | 'AI_FOLLOW_UP' | 'AI_PAUSE_NOTICE' | 'TEST_CONTROL' | 'MANUAL_CRM' | 'BUSINESS_NOTIFICATION';
 async function activeHumanPause(userId: string): Promise<number | undefined> {
@@ -17,6 +18,7 @@ export async function canSendByPurpose(userId: string, purpose: ZaloSendPurpose)
   if (purpose !== 'MANUAL_CRM' && await activeHumanPause(userId)) {
     return false;
   }
+  if ((purpose === 'AI_REPLY' || purpose === 'AI_FOLLOW_UP') && isAutomatedConversationPaused(getLinkedZaloIds(userId))) return false;
   return canSendZaloOA(userId);
 }
 
@@ -37,6 +39,10 @@ export async function sendZaloOATextRequest(authToken: string, userId: string, t
       console.info(`[HUMAN_PAUSE_SEND_BLOCKED] customer=${userId} purpose=${purpose} until=${new Date(pauseUntil).toISOString()}`);
       throw new Error('ZALO_HUMAN_PAUSE_BLOCKED');
     }
+  }
+  if ((purpose === 'AI_REPLY' || purpose === 'AI_FOLLOW_UP') && isAutomatedConversationPaused(getLinkedZaloIds(userId))) {
+    console.info(`[CHAT_PAUSE_SEND_BLOCKED] customer=${userId} purpose=${purpose}`);
+    throw new Error('ZALO_CONVERSATION_PAUSED');
   }
   if (!canSendZaloOA(userId)) throw new Error('ZALO_OA_SEND_BLOCKED');
   const response = await postText(authToken, userId, text);

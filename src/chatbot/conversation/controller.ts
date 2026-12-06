@@ -6,16 +6,16 @@ import { handleOAIntervention } from './handover/service';
 import { clearExpiredHumanPauseForIds, getHumanPauseUntil, HUMAN_PAUSE_MS, setHumanPauseUntil } from './handover/pause';
 import { handleSupplierCommand } from '../../modules/supplier/commands';
 import { inMemoryCustomers } from '../../modules/customer/state';
-import { ensureActiveChatSession, saveSessionsCache } from './service';
+import { ensureActiveChatSession, findExistingConversationSession, saveSessionsCache } from './service';
 import { handlePartnerZaloMessage } from './orchestrator';
 import { logZaloEvent } from '../../modules/zalo/events';
-import { grantTestSendUnlock, hasTestSendUnlock, revokeTestSendUnlock, TEST_SEND_UNLOCK_MS } from '../../modules/zalo/messaging/test-send-unlock';
+import { grantTestSendUnlock, hasTestSendUnlock, isTestUserAllowed, revokeTestSendUnlock, TEST_SEND_UNLOCK_MS } from '../../modules/zalo/messaging/test-send-unlock';
 import { recordCrmInteraction } from '../../modules/customer/service';
 import { randomUUID } from 'node:crypto';
 import { applySpamAssessment, ensureConversationControl, getPauseReason, MAX_CONSECUTIVE_SPAM, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, recordCustomerMessage, withKeyedSerialLock } from './control';
 import { conversationLocks, getConversationGeneration } from './locks';
 import { processExpressBasic } from '../express-basic/service';
-import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, resetZaloSession, storeIdempotentResult, withSessionLock } from '../express-basic/session';
+import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, replaceClosedSessionWithNewOrder, resetZaloSession, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { expressDraftToCrmInfo } from '../express-basic/crm-adapter';
 
@@ -96,9 +96,12 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
     const allLinkedIds = getLinkedZaloIds(userId);
     await withKeyedSerialLock(conversationLocks, `zalo:${[...allLinkedIds].sort().join('|')}`, async () => {
     const startGeneration = getConversationGeneration(allLinkedIds);
+    let activeConversationSessionId: string | null = null;
     const generationStillCurrent = async (stage: string): Promise<boolean> => {
-      const pauseUntil = await getHumanPauseUntil(allLinkedIds);
-      if (getConversationGeneration(allLinkedIds) !== startGeneration || (pauseUntil && pauseUntil > Date.now())) {
+      const currentAliases = Array.from(new Set([...allLinkedIds, ...getLinkedZaloIds(userId)]));
+      const pauseUntil = await getHumanPauseUntil(currentAliases);
+      const conversationMissing = Boolean(activeConversationSessionId && !findExistingConversationSession(currentAliases, activeConversationSessionId));
+      if (getConversationGeneration(currentAliases) !== startGeneration || (pauseUntil && pauseUntil > Date.now()) || conversationMissing) {
         console.info(`[HUMAN_PAUSE_SKIP] stage=${stage} customer=${userId}`);
         if (stage.includes('AFTER') || stage.includes('IN_FLIGHT') || stage === 'BEFORE_SEND') {
           console.info(`[HUMAN_PAUSE_DROP_AI_RESULT] stage=${stage} customer=${userId}`);
@@ -120,6 +123,7 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       const now = Date.now();
       const messageId = String(message?.msg_id || '').trim();
       const { session } = ensureActiveChatSession(userId, { linkedIds: allLinkedIds, initialInfo: {} });
+      activeConversationSessionId = session.sessionId || null;
       ensureConversationControl(session);
       const oaId = normalizeZaloId(payload?.oa_id) || normalizeZaloId(recipient?.id) || 'default-oa';
       const conversationSessionId = String(session.sessionId || '');
@@ -172,6 +176,10 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       // switch. Incoming webhooks remain enabled, and their messages use the
       // normal customer conversation pipeline.
       if (testCommand === '#test') {
+        if (!isTestUserAllowed(allLinkedIds)) {
+          console.warn('[ZALO_TEST_UNLOCK_DENIED]');
+          return;
+        }
         const expiresAt = grantTestSendUnlock(allLinkedIds);
         await sendTestStarted(userId, 'Đã mở quyền trò chuyện thử nghiệm trong 30 phút. Tin nhắn của anh/chị sẽ được xử lý như hội thoại khách hàng bình thường.');
         console.info(`[Zalo Test Unlock] Started user=${userId}; expires_at=${new Date(expiresAt).toISOString()}; window_ms=${TEST_SEND_UNLOCK_MS}`);
@@ -179,8 +187,8 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       }
 
       if (testCommand === '#endtest') {
-        await sendTestEnded(userId, 'Đã kết thúc quyền trò chuyện thử nghiệm.');
         revokeTestSendUnlock(allLinkedIds);
+        await sendTestEnded(userId, 'Đã kết thúc quyền trò chuyện thử nghiệm.');
         console.info(`[Zalo Test Unlock] Ended user=${userId}`);
         return;
       }
@@ -213,19 +221,23 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       }
 
       // 3. PHIÊN CHAT CỐ ĐỊNH 24H CHO KHÁCH HÀNG ZALO OA; khách chọn nhóm rồi chọn nhánh con
-      const isResetOrder = /^(?:tạo\s*đơn\s*mới|đơn\s*mới|hủy\s*đơn|làm\s*lại|reset)\b/i.test(trimmed);
-      if (isResetOrder) expressSession = resetZaloSession(expressOwner, allLinkedIds);
+      const isResetOrder = /^(?:tạo\s*đơn\s*mới|đơn\s*mới|làm\s*lại|reset)\b/i.test(trimmed);
       if (!await generationStillCurrent('BEFORE_AI')) return;
       if (!session.isPaused && session.customerMessageCount >= MAX_CUSTOMER_MESSAGES) {
         if (messageId) session.processedCustomerMessageIds.push(messageId);
         pauseConversation(session, 'MESSAGE_LIMIT_REACHED');
         session.lastActive = now; session.lastCustomerMessageAt = now;
-        session.history.push({ role: 'user', content: userText }, { role: 'model', content: PAUSE_SUPPORT_REPLY });
+        session.history.push({ role: 'user', content: userText });
         await recordCrmInteraction(userId, 'user', userText, session.currentInfo, undefined, session.sessionId);
         saveSessionsCache();
-        await sendSessionLimitNotice(userId, PAUSE_SUPPORT_REPLY);
-        await recordCrmInteraction(userId, 'bot', PAUSE_SUPPORT_REPLY, session.currentInfo, 'ShipBot AI (Phiên đã tạm dừng)', session.sessionId, { source: 'rule', steps: [{ node: 'session_control', status: 'ok', reason: 'MESSAGE_LIMIT_RECOVERY', detail: { messageLimit: { count: session.customerMessageCount, max: MAX_CUSTOMER_MESSAGES }, sessionControl: { isPaused: true, pauseReason: session.pauseReason } } }] });
-        console.info(`[Chat Pause] customer=${userId} reason=MESSAGE_LIMIT_RECOVERY message_count=${session.customerMessageCount}; notice_sent=true`);
+        const sent = await sendSessionLimitNotice(userId, PAUSE_SUPPORT_REPLY);
+        if (sent) {
+          session.history.push({ role: 'model', content: PAUSE_SUPPORT_REPLY });
+          session.lastBotMessageAt = Date.now();
+          saveSessionsCache();
+          await recordCrmInteraction(userId, 'bot', PAUSE_SUPPORT_REPLY, session.currentInfo, 'ShipBot AI (Phiên đã tạm dừng)', session.sessionId, { source: 'rule', steps: [{ node: 'session_control', status: 'ok', reason: 'MESSAGE_LIMIT_RECOVERY', detail: { messageLimit: { count: session.customerMessageCount, max: MAX_CUSTOMER_MESSAGES }, sessionControl: { isPaused: true, pauseReason: session.pauseReason }, noticeSent: true } }] });
+        }
+        console.info(`[Chat Pause] customer=${userId} reason=MESSAGE_LIMIT_RECOVERY message_count=${session.customerMessageCount}; notice_sent=${sent}`);
         return;
       }
       const countResult = recordCustomerMessage(session, messageId);
@@ -241,6 +253,12 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       if (!countResult.counted) return;
       saveSessionsCache();
 
+      if (isResetOrder && !session.humanTakeover) {
+        expressSession = await resetZaloSession(expressOwner, allLinkedIds);
+        session.history = [];
+        session.currentInfo = {};
+      }
+
       // The pause is independent of the 24-hour chat session. Once its deadline
       // has passed, clear old takeover flags before processing this new message.
       if (session.humanTakeover || allLinkedIds.some((id) => inMemoryCustomers.get(id)?.human_takeover)) {
@@ -248,11 +266,6 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
         session.humanTakeoverBy = undefined;
         session.humanTakeoverAt = undefined;
         await clearExpiredHumanPauseForIds(allLinkedIds, now);
-      }
-
-      if (isResetOrder && !session.humanTakeover) {
-        session.history = [];
-        session.currentInfo = {};
       }
 
       session.lastActive = Date.now();
@@ -304,10 +317,14 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
         const committed = pauseReason && spam.isSpam
           ? structuredClone(expressSession)
           : working;
-        committed.history = committed.history.slice(0, historyLength);
+        committed.history = result.newOrder ? [] : committed.history.slice(0, historyLength);
         committed.history.push({ role: 'user', content: userText });
         committed.updatedAt = Date.now();
-        commitSessionChanges(expressSession, committed);
+        if (result.newOrder && !(pauseReason && spam.isSpam)) {
+          expressSession = replaceClosedSessionWithNewOrder(expressSession, committed);
+        } else {
+          commitSessionChanges(expressSession, committed);
+        }
         session.history.push({ role: 'user', content: userText });
         session.currentInfo = expressDraftToCrmInfo(expressSession.draft);
         session.lastActive = Date.now();

@@ -11,10 +11,10 @@ import { EXPRESS_BASIC_INTENTS, type ExpressBasicAnalysis, type ExpressBasicSess
 import { EXPRESS_BASIC_SYSTEM, EXPRESS_BASIC_SCHEMA } from '../src/chatbot/express-basic/prompt';
 import { validateAnalysis } from '../src/chatbot/express-basic/validator';
 import { createEmptyDraft, updateDraft } from '../src/chatbot/express-basic/draft';
-import { clearExpressBasicSessionsForTests, getOrCreateSession } from '../src/chatbot/express-basic/session';
+import { clearExpressBasicSessionsForTests, ensureFormToken, getExperimentSession, getOrCreateSession, getSessionByFormToken, isCurrentSession, replaceClosedSessionWithNewOrder } from '../src/chatbot/express-basic/session';
 import { EXPRESS_FORM_PATH, EXPRESS_REPLIES, getExpressFormBaseUrl, INTENT_PRIORITY, resolveIntentPriority } from '../src/chatbot/express-basic/rules';
 
-const analysis = (intent: ExpressBasicAnalysis['intent'], reply = '', matchedIntents: ExpressBasicAnalysis['matchedIntents'] = [intent]): ExpressBasicAnalysis => ({ intent, matchedIntents, reason: `mock ${intent}`, reply, spamAssessment: { isSpam: false, reason: 'valid test conversation' } });
+const analysis = (intent: ExpressBasicAnalysis['intent'], reply = '', matchedIntents: ExpressBasicAnalysis['matchedIntents'] = [intent]): ExpressBasicAnalysis => ({ intent, matchedIntents, reason: `mock ${intent}`, reply, spamAssessment: { isSpam: false, reason: 'valid test conversation' }, inquiryTarget: null });
 const modelCall = (value: unknown): ModelCall => async () => ({ value, detail: { model: 'mock-gemini', metadata: { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 } } });
 const extraction = (inputFields: Record<string, unknown>, status: 'DONE' | 'NEED_CUSTOMER_INFO' = 'DONE') => {
   const fields: Record<string, unknown> = {
@@ -103,7 +103,7 @@ test('intent precedence is one canonical order and resolves all required candida
   for (const [matched, expected] of cases) assert.equal(resolveIntentPriority(matched), expected);
   assert.equal(resolveIntentPriority(['BAD', null, 42]), null);
   assert.equal(resolveIntentPriority(null), null);
-  assert.deepEqual((EXPRESS_BASIC_SCHEMA as any).required, ['intent', 'matchedIntents', 'reason', 'reply', 'spamAssessment']);
+  assert.deepEqual((EXPRESS_BASIC_SCHEMA as any).required, ['intent', 'matchedIntents', 'reason', 'reply', 'spamAssessment', 'inquiryTarget']);
   assert.equal((EXPRESS_BASIC_SCHEMA as any).properties.matchedIntents.minItems, '1');
   assert.equal((EXPRESS_BASIC_SCHEMA as any).properties.matchedIntents.maxItems, '7');
   assert.deepEqual((EXPRESS_BASIC_SCHEMA as any).properties.matchedIntents.items.enum, [...INTENT_PRIORITY]);
@@ -227,6 +227,24 @@ test('each normal turn calls Gemini once; greeting is answered by a fixed rule',
   const intentNode = result.aiTrace?.steps.find((step) => step.node === 'gemini_intent');
   assert.equal((intentNode?.detail as any).systemPrompt, EXPRESS_BASIC_SYSTEM);
   assert.ok(result.aiTrace?.steps.some((step) => step.node === 'rule_base_reply' && step.reason === 'REPLY_SOURCE_RULE_BASE'));
+});
+
+test('quote-history INQUIRY keeps Gemini history answer and does not create a current quote', async () => {
+  clearExpressBasicSessionsForTests();
+  let pricingTraceCount = 0;
+  const result = await processExpressBasic(
+    session('quote-history-target'),
+    'Báo giá lần đầu của mình là bao nhiêu?',
+    async () => ({
+      value: { ...analysis('INQUIRY', 'Lần đầu em đã báo 180.000 đồng ạ.'), inquiryTarget: 'QUOTE_HISTORY' },
+      detail: {},
+    }),
+  );
+  pricingTraceCount = result.aiTrace?.steps.filter((step) => step.node === 'pricing').length || 0;
+  assert.equal(result.intent, 'INQUIRY');
+  assert.equal(result.reply, 'Lần đầu em đã báo 180.000 đồng ạ.');
+  assert.equal(result.quoteVersion, undefined);
+  assert.equal(pricingTraceCount, 0);
 });
 
 test('intent examples route to the existing seven-intent handlers and trace the replaced prompt', async () => {
@@ -776,7 +794,7 @@ test('weight without a unit remains incomplete instead of defaulting to kg or in
   assert.ok(result.validation.rejected.some((issue) => issue.code === 'CARGO_DETAILS_REQUIRED'));
 });
 
-test('inquiry/support use Gemini reply; STOP closes; later turns suppress Gemini', async () => {
+test('inquiry/support use Gemini reply; STOP closes; greeting does not reopen the order', async () => {
   clearExpressBasicSessionsForTests();
   const current = session();
   const inquiry = await processExpressBasic(current, 'Có chính sách gì?', modelCall(analysis('INQUIRY', 'Knowledge chưa có nội dung này.')));
@@ -786,9 +804,36 @@ test('inquiry/support use Gemini reply; STOP closes; later turns suppress Gemini
   const stopped = await processExpressBasic(current, 'Tôi hủy yêu cầu', modelCall(analysis('STOP', 'Cảm ơn anh/chị.')));
   assert.equal(stopped.closed, true);
   let calls = 0;
-  const suppressed = await processExpressBasic(current, 'Tin sau khi đóng', async () => { calls++; throw new Error('should not run'); });
-  assert.equal(suppressed.suppressed, true);
-  assert.equal(calls, 0);
+  const greeting = await processExpressBasic(current, 'Chào bạn', async () => { calls++; return { value: analysis('GREETING'), detail: {} }; });
+  assert.equal(greeting.intent, 'GREETING');
+  assert.equal(greeting.closed, true);
+  assert.equal(greeting.newOrder, undefined);
+  assert.equal(calls, 1);
+});
+
+test('STOP followed by an explicit transport request opens a fresh order session once', async () => {
+  clearExpressBasicSessionsForTests();
+  const closed = getOrCreateSession('stop-then-new-request');
+  closed.draft.pickup = 'Old pickup';
+  closed.draftVersion = 4;
+  const oldToken = ensureFormToken(closed);
+  const stopped = await processExpressBasic(closed, 'Tôi không gửi nữa', modelCall(analysis('STOP', 'Cảm ơn anh/chị.')));
+  assert.equal(stopped.closed, true);
+  assert.equal(getSessionByFormToken(oldToken), undefined);
+
+  const working = structuredClone(closed);
+  const nextOrder = await processExpressBasic(working, 'Tôi muốn gửi một đơn khác', modelCall(analysis('SERVICE_REQUEST')));
+  assert.equal(nextOrder.newOrder, true);
+  assert.equal(nextOrder.closed, false);
+  assert.equal(working.draft.pickup, '');
+  const replacement = replaceClosedSessionWithNewOrder(closed, working);
+  assert.notEqual(replacement.sessionId, closed.sessionId);
+  assert.equal(isCurrentSession(closed), false);
+  assert.equal(isCurrentSession(replacement), true);
+  assert.equal(getExperimentSession('stop-then-new-request'), replacement);
+  assert.equal(replacement.status, 'ACTIVE');
+  assert.equal(replacement.draftVersion, 0);
+  clearExpressBasicSessionsForTests();
 });
 
 test('Gemini timeout is traced as GEMINI_TIMEOUT without misclassifying intent as UNKNOWN', async () => {

@@ -74,7 +74,7 @@ test('chat updates the same draft with stable item identity and the form reads i
   session.formSent = true;
   const token = ensureFormToken(session);
   const addChatItem: ExpressBasicAnalysis = {
-    intent: 'PROVIDE_INFO', matchedIntents: ['PROVIDE_INFO'], reason: 'mock', reply: '', spamAssessment: { isSpam: false, reason: 'provides shipping information' },
+    intent: 'PROVIDE_INFO', matchedIntents: ['PROVIDE_INFO'], reason: 'mock', reply: '', spamAssessment: { isSpam: false, reason: 'provides shipping information' }, inquiryTarget: null,
   };
   const result = await processExpressBasic(session, '2 kg sách', async (_system, input) => {
     if ((input as any).message) return { value: addChatItem, detail: {} };

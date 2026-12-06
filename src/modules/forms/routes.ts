@@ -4,7 +4,7 @@ import type { ErrorRequestHandler } from 'express';
 import { ROOT_DIR } from '../../config/paths';
 import { validateExpressForm } from './express/validator';
 import { clearResolvedPendingUpdateIssues, getDraft, getDraftVersion, rememberPendingUpdateIssues, updateDraft } from '../../chatbot/express-basic/draft';
-import { getSessionByFormToken, withSessionLock } from '../../chatbot/express-basic/session';
+import { getSessionByFormToken, isCurrentSession, withSessionLock } from '../../chatbot/express-basic/session';
 import { resolveExpressBasicAddress } from '../../chatbot/express-basic/info/address';
 import { callGemini } from '../../chatbot/services/gemini-client';
 import { createEmptyDraft } from '../../chatbot/express-basic/draft';
@@ -13,6 +13,7 @@ import { buildPublicQuoteHistory, getCurrentValidation, maybeGenerateQuote, toPu
 import { deliverFormQuoteLocked } from '../../chatbot/express-basic/delivery';
 import { getHumanPauseUntil } from '../../chatbot/conversation/handover/pause';
 import { getLinkedZaloIds } from '../zalo/messaging/outbound-tracking';
+import { findExistingConversationSession } from '../../chatbot/conversation/service';
 
 export const formsRouter = Router();
 
@@ -45,7 +46,7 @@ formsRouter.get('/form/express/form.js', (_req, res, next) => {
 
 const FORM_TOKEN = /^[a-f0-9]{64}$/u;
 
-async function isZaloHumanPaused(session: NonNullable<ReturnType<typeof getSessionByFormToken>>): Promise<boolean> {
+async function isZaloAutomationPaused(session: NonNullable<ReturnType<typeof getSessionByFormToken>>): Promise<boolean> {
   if (session.owner.channel !== 'ZALO') return false;
   const owner = session.owner;
   const linkedIds = new Set([
@@ -55,7 +56,8 @@ async function isZaloHumanPaused(session: NonNullable<ReturnType<typeof getSessi
     ...getLinkedZaloIds(owner.recipientUserId),
   ]);
   const pauseUntil = await getHumanPauseUntil(Array.from(linkedIds));
-  return Boolean(pauseUntil && pauseUntil > Date.now());
+  const conversation = findExistingConversationSession(Array.from(linkedIds), owner.conversationSessionId);
+  return Boolean((pauseUntil && pauseUntil > Date.now()) || !conversation || conversation.isPaused);
 }
 
 formsRouter.get('/api/forms/express/session/:token', async (req, res) => {
@@ -90,7 +92,7 @@ formsRouter.patch('/api/forms/express/session/:token', express.json({ limit: '64
   if (!initial) return res.status(410).json({ error: 'FORM_SESSION_EXPIRED' });
   return withSessionLock(initial.sessionId, async () => {
     const session = getSessionByFormToken(token);
-    if (!session) return res.status(410).json({ error: 'FORM_SESSION_EXPIRED' });
+    if (!session || !isCurrentSession(session)) return res.status(410).json({ error: 'FORM_SESSION_EXPIRED' });
     const currentVersion = getDraftVersion(session);
     if (value.version !== currentVersion) {
       return res.status(409).json({
@@ -105,11 +107,11 @@ formsRouter.patch('/api/forms/express/session/:token', express.json({ limit: '64
     for (const field of ['pickup', 'destination'] as const) {
       const candidate = patch[field];
       if (typeof candidate !== 'string' || !candidate.trim()) continue;
-      const humanPaused = await isZaloHumanPaused(session);
-      if (humanPaused) {
-        const issue = { field, code: 'HUMAN_PAUSE_ADDRESS_REVIEW', message: 'Địa chỉ đang chờ nhân viên hỗ trợ xác minh.' };
-        addressUpdates[field] = { rawAddress: candidate, normalizedAddress: null, status: 'UNRESOLVED', source: 'FORM', reason: 'HUMAN_PAUSE_ACTIVE', issue };
-        addressTrace.push({ node: 'address_resolution_result', status: 'skip', reason: 'HUMAN_PAUSE_ACTIVE', detail: { field, geminiCalls: 0 } });
+      const automationPaused = await isZaloAutomationPaused(session);
+      if (automationPaused) {
+        const issue = { field, code: 'AUTOMATION_PAUSED_ADDRESS_REVIEW', message: 'Địa chỉ đã được lưu và sẽ được kiểm tra khi nhân viên tiếp tục hỗ trợ.' };
+        addressUpdates[field] = { rawAddress: candidate, normalizedAddress: null, status: 'UNRESOLVED', source: 'FORM', reason: 'AUTOMATION_PAUSED', issue };
+        addressTrace.push({ node: 'address_resolution_result', status: 'skip', reason: 'AUTOMATION_PAUSED', detail: { field, geminiCalls: 0 } });
         delete patch[field];
         continue;
       }
@@ -119,14 +121,17 @@ formsRouter.patch('/api/forms/express/session/:token', express.json({ limit: '64
         candidate,
         'FORM',
         callGemini,
-        () => isZaloHumanPaused(session).then((paused) => !paused),
+        () => isZaloAutomationPaused(session).then((paused) => !paused),
       );
+      if (!isCurrentSession(session) || getSessionByFormToken(token) !== session || session.status !== 'ACTIVE') {
+        return res.status(410).json({ error: 'FORM_SESSION_EXPIRED' });
+      }
       // OPS takeover may happen while address normalization is in flight.
       // Drop that result and persist the customer's raw input for staff review.
-      if (await isZaloHumanPaused(session)) {
-        const issue = { field, code: 'HUMAN_PAUSE_ADDRESS_REVIEW', message: 'Địa chỉ đang chờ nhân viên hỗ trợ xác minh.' };
-        addressUpdates[field] = { rawAddress: candidate, normalizedAddress: null, status: 'UNRESOLVED', source: 'FORM', reason: 'HUMAN_PAUSE_ACTIVE', issue };
-        addressTrace.push({ node: 'address_resolution_result', status: 'skip', reason: 'HUMAN_PAUSE_ACTIVE', detail: { field, geminiCalls: resolution.geminiCalls, resultDiscarded: true } });
+      if (await isZaloAutomationPaused(session)) {
+        const issue = { field, code: 'AUTOMATION_PAUSED_ADDRESS_REVIEW', message: 'Địa chỉ đã được lưu và sẽ được kiểm tra khi nhân viên tiếp tục hỗ trợ.' };
+        addressUpdates[field] = { rawAddress: candidate, normalizedAddress: null, status: 'UNRESOLVED', source: 'FORM', reason: 'AUTOMATION_PAUSED', issue };
+        addressTrace.push({ node: 'address_resolution_result', status: 'skip', reason: 'AUTOMATION_PAUSED', detail: { field, geminiCalls: resolution.geminiCalls, resultDiscarded: true } });
         delete patch[field];
         continue;
       }
@@ -134,6 +139,9 @@ formsRouter.patch('/api/forms/express/session/:token', express.json({ limit: '64
       addressUpdates[field] = resolution.state;
       if (resolution.valueToSave) patch[field] = resolution.valueToSave;
       else delete patch[field];
+    }
+    if (!isCurrentSession(session) || getSessionByFormToken(token) !== session || session.status !== 'ACTIVE') {
+      return res.status(410).json({ error: 'FORM_SESSION_EXPIRED' });
     }
     const result = updateDraft(session, patch, 'FORM', addressUpdates);
     clearResolvedPendingUpdateIssues(session, result.acceptedFields);
@@ -143,6 +151,7 @@ formsRouter.patch('/api/forms/express/session/:token', express.json({ limit: '64
     const delivery = quoteResult.created && quoteResult.quote && session.owner.channel === 'ZALO'
       ? await deliverFormQuoteLocked(session, quoteResult.quote.quoteVersion)
       : undefined;
+    if (!isCurrentSession(session) || getSessionByFormToken(token) !== session) return res.status(410).json({ error: 'FORM_SESSION_EXPIRED' });
     return res.json({
       status: session.status,
       version: getDraftVersion(session),

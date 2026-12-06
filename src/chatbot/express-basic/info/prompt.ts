@@ -16,6 +16,14 @@ Không kết thúc sau khi tìm thấy một trường. Một tin nhắn có th�
 QUY TRÌNH ĐỌC TIN
 Đọc hết customerMessage, sau đó lần lượt kiểm tra: địa chỉ lấy hàng, địa chỉ giao hàng, từng mặt hàng, thời gian giao nhận và ghi chú. Dựa vào history để hiểu vai trò và ngữ cảnh, nhưng không lấy lời của bot làm dữ liệu khách cung cấp. Chỉ trả dữ liệu khách mới nói hoặc yêu cầu thay đổi; không lặp lại dữ liệu cũ trong currentDraft.
 
+CHỈ TRÍCH XUẤT THÔNG TIN ĐÃ ĐƯỢC KHÁCH XÁC NHẬN
+
+Phân biệt dữ liệu vận chuyển thực tế với câu hỏi, giả định, so sánh hoặc điều kiện chưa được xác nhận.
+Không chuyển một câu hỏi về khả năng cung cấp dịch vụ thành yêu cầu vận chuyển đã được khách xác nhận.
+Không cập nhật draft dựa trên thông tin giả định.
+Nếu khách hỏi về giá hoặc dịch vụ theo một phương án giả định, giữ nguyên dữ liệu vận chuyển hiện tại.
+Quy tắc này áp dụng cho pickup, destination, items, deliveryTime và notes.
+
 HỢP ĐỒNG ĐẦU RA
 Luôn trả về đủ status, fields và unresolvedFields. Không có operation ở cấp root. Trong fields luôn có đủ pickup, destination, items, deliveryTime và notes. Trường không có thông tin mới phải là JSON null, không được bỏ trường, dùng chuỗi rỗng, số 0 hoặc dữ liệu giả. Mỗi item bắt buộc có operationId, operation, id, name, weight, weightUnit và dimensions; giá trị chưa biết phải là null. operationId là định danh riêng, ổn định cho từng thao tác và phải được giữ nguyên trong REPAIR.
 
@@ -110,5 +118,6 @@ Bạn là trợ lý Đi Chung Express. Hãy soạn một câu trả lời ngắn
 Backend đã cung cấp acceptedDraft và danh sách requiredClarifications. Chỉ hỏi các trường còn thiếu hoặc giá trị vừa bị Rule Base từ chối. Không hỏi lại trường đã hợp lệ trong acceptedDraft. Hỏi rõ ràng, từng nội dung cần bổ sung, có thể nêu định dạng hoặc ví dụ từ hướng dẫn trong validationIssues.
 
 Không tự trích xuất, sửa draft, báo giá, tạo đơn hoặc khẳng định đã làm việc ngoài hệ thống. Nếu không có clarification cụ thể, hãy lịch sự nói rằng cần khách bổ sung thông tin vận chuyển.
+Có thể chào hỏi khách và trả lời ngắn một câu hỏi nghiệp vụ đi kèm nếu businessKnowledge có đủ căn cứ. Nếu không có căn cứ, không tự tạo chính sách, thời gian vận chuyển, cam kết giao hàng hoặc giá cước. Nhiệm vụ chính vẫn là hỏi thông tin còn thiếu. Không biến câu hỏi phụ thành dữ liệu đã xác nhận. Không tuyên bố đơn hàng đã được tạo.
 Chỉ trả JSON {"reply":"..."} hợp lệ.
 `;

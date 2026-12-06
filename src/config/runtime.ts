@@ -10,7 +10,7 @@ export const runtime = {
     allowRemote: true,
   },
   zalo: {
-    live: true,
+    live: false,
     tokenMode: 'local_owner' as TokenMode,
     refresh: true,
   },

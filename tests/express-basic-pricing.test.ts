@@ -5,13 +5,15 @@ import express from 'express';
 import test from 'node:test';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
 import { createEmptyDraft, updateDraft, rememberPendingUpdateIssues } from '../src/chatbot/express-basic/draft';
-import { clearExpressBasicSessionsForTests, getOrCreateSession, withSessionLock } from '../src/chatbot/express-basic/session';
+import { clearExpressBasicSessionsForTests, getOrCreateSession, getOrCreateZaloSession, withSessionLock } from '../src/chatbot/express-basic/session';
 import { getCurrentValidation, getValidCurrentQuote, maybeGenerateQuote } from '../src/chatbot/express-basic/pricing/service';
 import { adaptExpressDraftToPricing } from '../src/chatbot/express-basic/pricing/adapter';
 import { pricingState } from '../src/modules/pricing/state';
 import type { ExpressBasicAnalysis, ExpressBasicSession } from '../src/chatbot/express-basic/types';
 import type { ModelCall } from '../src/chatbot/services/gemini-client';
 import { formsRouter } from '../src/modules/forms/routes';
+import { deliverFormQuoteLocked } from '../src/chatbot/express-basic/delivery';
+import { zaloUserSessions } from '../src/chatbot/conversation/state';
 
 const fullDraft = (weights: Array<{ weight: number | null; weightUnit: 'kg' | 'g'; dimensions?: { length: number; width: number; height: number } | null }>) => ({
   pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội',
@@ -41,7 +43,7 @@ async function withFormsServer(run: (base: string) => Promise<void>) {
   finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
 }
 
-const analysis = (intent: ExpressBasicAnalysis['intent'], reply = ''): ExpressBasicAnalysis => ({ intent, matchedIntents: [intent], reason: 'mock test', reply, spamAssessment: { isSpam: false, reason: 'valid test message' } });
+const analysis = (intent: ExpressBasicAnalysis['intent'], reply = ''): ExpressBasicAnalysis => ({ intent, matchedIntents: [intent], reason: 'mock test', reply, spamAssessment: { isSpam: false, reason: 'valid test message' }, inquiryTarget: null });
 
 test('incomplete draft is not priced', () => {
   clearExpressBasicSessionsForTests();
@@ -270,6 +272,38 @@ test('Form patch that completes draft calculates once and returns a quote for th
   clearExpressBasicSessionsForTests();
 });
 
+test('Form quote is suppressed and never backfilled when its Zalo conversation is paused', async () => {
+  clearExpressBasicSessionsForTests();
+  const owner = { channel: 'ZALO' as const, oaId: 'oa-form-pause', customerId: 'form-pause-customer', recipientUserId: 'form-pause-customer', conversationSessionId: 'form-pause-chat' };
+  const session = getOrCreateZaloSession(owner, [owner.customerId]).session;
+  const draftResult = updateDraft(session, fullDraft([{ weight: 1, weightUnit: 'kg' }]), 'FORM');
+  assert.equal(draftResult.validation.status, 'VALID');
+  const quote = maybeGenerateQuote(session, { source: 'FORM' }).quote;
+  assert.ok(quote);
+  zaloUserSessions.set(owner.customerId, {
+    sessionId: owner.conversationSessionId,
+    canonicalCustomerId: owner.customerId,
+    sessionStartedAt: Date.now(),
+    history: [],
+    currentInfo: {},
+    lastActive: Date.now(),
+    consecutiveSpamCount: 3,
+    customerMessageCount: 3,
+    isPaused: true,
+    pauseReason: 'SPAM_THRESHOLD',
+    pausedAt: new Date().toISOString(),
+    processedCustomerMessageIds: [],
+  });
+  try {
+    const result = await deliverFormQuoteLocked(session, quote.quoteVersion);
+    assert.equal(result.status, 'SUPPRESSED');
+    assert.equal(session.quoteDelivery[String(quote.quoteVersion)], 'SUPPRESSED');
+  } finally {
+    zaloUserSessions.delete(owner.customerId);
+    clearExpressBasicSessionsForTests();
+  }
+});
+
 test('concurrent source updates serialize and do not duplicate an identical quote', async () => {
   clearExpressBasicSessionsForTests();
   const session = readySession('quote-concurrent');
@@ -313,7 +347,7 @@ test('price inquiry against a valid quote does not create another quote version'
   const quote = maybeGenerateQuote(session, { source: 'CHAT' }).quote!;
   const call: ModelCall = async (_system, input) => {
     assert.equal((input as any).currentQuote.quoteVersion, quote.quoteVersion);
-    return { value: analysis('INQUIRY', 'Giá dự kiến hiện tại là như báo giá.'), detail: {} };
+    return { value: { ...analysis('INQUIRY', 'Giá dự kiến hiện tại là như báo giá.'), inquiryTarget: 'CURRENT_QUOTE' }, detail: {} };
   };
   const response = await processExpressBasic(session, 'Báo giá hiện tại bao nhiêu?', call);
   assert.equal(response.quoteVersion, quote.quoteVersion);

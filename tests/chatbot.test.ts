@@ -35,10 +35,35 @@ test('price engine uses source calculator', () => { assert.equal(parseVietnamese
 test('safe defaults do not send or refresh Zalo', async () => { validateConfiguration(); assert.equal(await sendZaloOAReply('test','hello'),false); assert.equal(await refreshZaloAccessToken(),null); });
 
 
-test('environment template only uses original DCE variables', () => {
+test('production configuration warns when ADMIN_PASSCODE is absent without logging a secret', () => {
+  const previousNodeEnv = process.env.NODE_ENV;
+  const previousPasscode = process.env.ADMIN_PASSCODE;
+  const previousLegacyKey = process.env.ADMIN_API_KEY;
+  const warnings: unknown[][] = [];
+  const originalWarn = console.warn;
+  process.env.NODE_ENV = 'production';
+  delete process.env.ADMIN_PASSCODE;
+  delete process.env.ADMIN_API_KEY;
+  console.warn = (...args: unknown[]) => { warnings.push(args); };
+  try {
+    validateConfiguration();
+    assert.deepEqual(warnings, [['[Config] ADMIN_PASSCODE is missing. Admin APIs are locked.']]);
+  } finally {
+    console.warn = originalWarn;
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    if (previousPasscode === undefined) delete process.env.ADMIN_PASSCODE;
+    else process.env.ADMIN_PASSCODE = previousPasscode;
+    if (previousLegacyKey === undefined) delete process.env.ADMIN_API_KEY;
+    else process.env.ADMIN_API_KEY = previousLegacyKey;
+  }
+});
+
+
+test('environment template includes the explicit test-user allowlist and safe live defaults', () => {
   const content = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
   const keys = [...content.matchAll(/^([A-Z_]+)=/gm)].map(match => match[1]);
-  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ADMIN_PASSCODE', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_OA_ACCESS_TOKEN', 'ZALO_REFRESH_TOKEN']);
+  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ADMIN_PASSCODE', 'ZALO_TEST_ALLOWED_USER_IDS', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_OA_ACCESS_TOKEN', 'ZALO_REFRESH_TOKEN']);
   assert.equal(databaseEnabled, Boolean(process.env.DATABASE_URL?.trim()));
   assert.equal(runtime.zalo.live, false);
   assert.equal(runtime.zalo.refresh, false);

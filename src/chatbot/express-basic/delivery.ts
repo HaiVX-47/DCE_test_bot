@@ -2,9 +2,10 @@ import { getHumanPauseUntil } from '../conversation/handover/pause';
 import { sendChatbotReply } from '../../modules/zalo/messaging/notifications/chatbot';
 import { canSendZaloOA } from '../../modules/zalo/messaging/policy';
 import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking';
+import { findExistingConversationSession, isAutomatedConversationPaused } from '../conversation/service';
 import { recordCrmInteraction } from '../../modules/customer/service';
 import { expressDraftToCrmInfo } from './crm-adapter';
-import { getSession, withSessionLock } from './session';
+import { getSession, isCurrentSession, withSessionLock } from './session';
 import type { ExpressBasicSession } from './types';
 
 export interface FormQuoteDeliveryResult {
@@ -27,7 +28,7 @@ export async function deliverFormQuoteLocked(session: ExpressBasicSession, quote
 
     const quote = session.quoteHistory.find((item) => item.quoteVersion === quoteVersion);
     const latest = session.quoteHistory.at(-1);
-    if (!quote || quote.source !== 'FORM' || quote !== latest || quote.draftVersion !== session.draftVersion || session.status !== 'ACTIVE') {
+    if (!isCurrentSession(session) || !quote || quote.source !== 'FORM' || quote !== latest || quote.draftVersion !== session.draftVersion || session.status !== 'ACTIVE') {
       return { status: 'STALE', quoteVersion };
     }
 
@@ -37,6 +38,12 @@ export async function deliverFormQuoteLocked(session: ExpressBasicSession, quote
 
     const userId = session.owner.recipientUserId;
     const aliases = Array.from(new Set([userId, session.owner.customerId, ...getLinkedZaloIds(userId)]));
+    const conversation = findExistingConversationSession(aliases, session.owner.conversationSessionId);
+    if (!conversation || conversation.isPaused || isAutomatedConversationPaused(aliases)) {
+      session.quoteDelivery[key] = 'SUPPRESSED';
+      session.updatedAt = Date.now();
+      return { status: 'SUPPRESSED', quoteVersion };
+    }
     const pauseUntil = await getHumanPauseUntil(aliases);
     if (pauseUntil && pauseUntil > Date.now()) {
       session.quoteDelivery[key] = 'SUPPRESSED';
@@ -50,8 +57,19 @@ export async function deliverFormQuoteLocked(session: ExpressBasicSession, quote
       return { status: 'SUPPRESSED', quoteVersion };
     }
 
+    if (!isCurrentSession(session) || session.status !== 'ACTIVE' || session.quoteHistory.at(-1) !== quote || quote.draftVersion !== session.draftVersion) {
+      session.quoteDelivery[key] = 'SUPPRESSED';
+      return { status: 'STALE', quoteVersion };
+    }
+
     session.quoteDelivery[key] = 'SENDING';
     session.updatedAt = Date.now();
+    const latestConversation = findExistingConversationSession(aliases, session.owner.conversationSessionId);
+    const latestPauseUntil = await getHumanPauseUntil(aliases);
+    if (!isCurrentSession(session) || session.status !== 'ACTIVE' || !latestConversation || latestConversation.isPaused || (latestPauseUntil && latestPauseUntil > Date.now())) {
+      session.quoteDelivery[key] = 'SUPPRESSED';
+      return { status: 'SUPPRESSED', quoteVersion };
+    }
     const sent = await sendChatbotReply(userId, quote.reply);
     if (!sent) {
       const currentPause = await getHumanPauseUntil(aliases);

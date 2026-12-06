@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import express from 'express';
 import test from 'node:test';
 import { expressBasicRouter } from '../src/chatbot/express-basic/routes';
-import { clearExpressBasicSessionsForTests, getExperimentSession, getOrCreateZaloSession, getSession } from '../src/chatbot/express-basic/session';
+import { clearExpressBasicSessionsForTests, commitSessionChanges, ensureFormToken, getExperimentSession, getOrCreateZaloSession, getSession, getSessionByFormToken, isCurrentSession, resetZaloSession, withExperimentSessionLock, withSessionLock } from '../src/chatbot/express-basic/session';
 import { geminiState } from '../src/chatbot/models/gemini';
 import { zaloUserSessions } from '../src/chatbot/conversation/state';
 import { inMemoryOrders } from '../src/modules/booking/state';
@@ -105,4 +105,70 @@ test('Web and Zalo share Express Basic while sessions and playground access stay
   assert.equal(getOrCreateZaloSession(owner, ['linked-a']).session.sessionId, zalo.sessionId);
   assert.equal(getSession(zalo.sessionId)?.owner.channel, 'ZALO');
   assert.equal(getSession('experiment-private-zalo-session'), undefined);
+});
+
+test('Zalo Express sessions separate customers and OAs while authenticated aliases converge', () => {
+  clearExpressBasicSessionsForTests();
+  const sharedConversation = 'same-chat-session';
+  const customerA = getOrCreateZaloSession({ channel: 'ZALO', oaId: 'oa-one', customerId: 'customer-a', recipientUserId: 'customer-a', conversationSessionId: sharedConversation }, ['customer-a', 'alias-a']).session;
+  const customerB = getOrCreateZaloSession({ channel: 'ZALO', oaId: 'oa-one', customerId: 'customer-b', recipientUserId: 'customer-b', conversationSessionId: sharedConversation }, ['customer-b']).session;
+  const customerAByAlias = getOrCreateZaloSession({ channel: 'ZALO', oaId: 'oa-one', customerId: 'alias-a', recipientUserId: 'alias-a', conversationSessionId: sharedConversation }, ['customer-a', 'alias-a']).session;
+  const customerAOtherOA = getOrCreateZaloSession({ channel: 'ZALO', oaId: 'oa-two', customerId: 'customer-a', recipientUserId: 'customer-a', conversationSessionId: sharedConversation }, ['customer-a']).session;
+  assert.notEqual(customerA.sessionId, customerB.sessionId);
+  assert.equal(customerAByAlias.sessionId, customerA.sessionId);
+  assert.notEqual(customerAOtherOA.sessionId, customerA.sessionId);
+  customerA.draft.pickup = 'A';
+  customerB.draft.pickup = 'B';
+  const tokenA = ensureFormToken(customerA);
+  const tokenB = ensureFormToken(customerB);
+  assert.equal(getSessionByFormToken(tokenA), customerA);
+  assert.equal(getSessionByFormToken(tokenB), customerB);
+  clearExpressBasicSessionsForTests();
+});
+
+test('experiment and form work serialize on the same session; reset invalidates stale form token and commit', async () => {
+  clearExpressBasicSessionsForTests();
+  const owner = { channel: 'ZALO' as const, oaId: 'oa-lock', customerId: 'lock-customer', recipientUserId: 'lock-customer', conversationSessionId: 'lock-chat' };
+  const initial = getOrCreateZaloSession(owner, ['lock-customer']).session;
+  const oldToken = ensureFormToken(initial);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const order: string[] = [];
+  const webWork = withExperimentSessionLock('lock-experiment', async () => withSessionLock(initial.sessionId, async () => {
+    order.push('web-start');
+    await gate;
+    const working = structuredClone(initial);
+    working.draft.pickup = 'old-session-write';
+    commitSessionChanges(initial, working);
+    order.push('web-end');
+  }));
+  await new Promise((resolve) => setImmediate(resolve));
+  const resetWork = resetZaloSession(owner, ['lock-customer']).then((next) => { order.push('reset'); return next; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(order, ['web-start']);
+  release();
+  await webWork;
+  const next = await resetWork;
+  assert.deepEqual(order, ['web-start', 'web-end', 'reset']);
+  assert.notEqual(next.sessionId, initial.sessionId);
+  assert.equal(isCurrentSession(initial), false);
+  assert.equal(getSessionByFormToken(oldToken), undefined);
+  assert.throws(() => commitSessionChanges(initial, structuredClone(initial)), /SUPERSEDED/u);
+  clearExpressBasicSessionsForTests();
+});
+
+test('session lock waits for in-flight work and does not acquire the same lock recursively', async () => {
+  clearExpressBasicSessionsForTests();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const events: string[] = [];
+  const first = withSessionLock('lock-session', async () => { events.push('first-start'); await gate; events.push('first-end'); });
+  await new Promise((resolve) => setImmediate(resolve));
+  const second = withSessionLock('lock-session', () => { events.push('second'); });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(events, ['first-start']);
+  release();
+  await Promise.all([first, second]);
+  assert.deepEqual(events, ['first-start', 'first-end', 'second']);
+  clearExpressBasicSessionsForTests();
 });

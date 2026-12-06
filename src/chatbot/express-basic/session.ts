@@ -12,7 +12,8 @@ const locks = new Map<string, Promise<void>>();
 type IdempotentEntry = { createdAt: number; sessionId: string; result: ExpressBasicResponse };
 const idempotency = new Map<string, Map<string, IdempotentEntry>>();
 
-const ownerKey = (owner: Extract<ExpressSessionOwner, { channel: 'ZALO' }>) => JSON.stringify([owner.oaId, owner.conversationSessionId]);
+type ZaloOwner = Extract<ExpressSessionOwner, { channel: 'ZALO' }>;
+const ownerKey = (owner: ZaloOwner) => JSON.stringify([owner.oaId, owner.canonicalCustomerId || owner.customerId, owner.conversationSessionId]);
 const aliasKey = (oaId: string, id: string) => JSON.stringify([oaId, id]);
 
 function newSession(sessionId: string, owner: ExpressSessionOwner, experimentId?: string): ExpressBasicSession {
@@ -52,6 +53,21 @@ function deleteSession(sessionId: string): void {
   idempotency.delete(sessionId);
 }
 
+export function isCurrentSession(session: ExpressBasicSession): boolean {
+  return sessions.get(session.sessionId) === session;
+}
+
+function withRawLock<T>(key: string, operation: () => Promise<T> | T): Promise<T> {
+  const previous = locks.get(key) || Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => { release = resolve; });
+  locks.set(key, current);
+  return previous.then(async () => {
+    try { return await operation(); }
+    finally { release(); if (locks.get(key) === current) locks.delete(key); }
+  });
+}
+
 function resolveSessionId(id: string): string | undefined {
   return sessions.has(id) ? id : experimentSessions.get(id) || zaloOwnerSessions.get(id);
 }
@@ -63,7 +79,7 @@ export function invalidateFormToken(session: ExpressBasicSession, options: { reg
 
 export function pruneExpiredSessions(now = Date.now()): void {
   for (const [id, session] of sessions) {
-    if (now - session.updatedAt > SESSION_TTL_MS) deleteSession(id);
+    if (now - session.updatedAt > SESSION_TTL_MS && !locks.has(id)) deleteSession(id);
   }
   for (const [sessionId, entries] of idempotency) {
     if (!sessions.has(sessionId)) { idempotency.delete(sessionId); continue; }
@@ -102,13 +118,43 @@ export function getOrCreateZaloSession(
   linkedCustomerIds: string[] = [],
 ): { session: ExpressBasicSession; isNewSession: boolean } {
   pruneExpiredSessions();
-  const key = ownerKey(owner);
-  const existingId = zaloOwnerSessions.get(key);
-  const existing = existingId ? sessions.get(existingId) : undefined;
+  const aliases = Array.from(new Set([owner.customerId, owner.recipientUserId, ...linkedCustomerIds]
+    .map((id) => String(id || '').trim())
+    .filter((id) => id && id !== owner.oaId)));
+  const canonicalCustomerId = aliases.slice().sort()[0] || owner.customerId;
+  const canonicalOwner: ZaloOwner = { ...owner, customerId: canonicalCustomerId, canonicalCustomerId, customerAliases: aliases };
+  const key = ownerKey(canonicalOwner);
+  const aliasSessionIds = new Set(aliases.map((id) => zaloAliasSessions.get(aliasKey(owner.oaId, id))).filter((id): id is string => Boolean(id)));
+  if (aliasSessionIds.size > 1) {
+    console.error('EXPRESS_SESSION_OWNER_CONFLICT');
+    throw new Error('EXPRESS_SESSION_OWNER_CONFLICT');
+  }
+  let existingId = zaloOwnerSessions.get(key) || aliasSessionIds.values().next().value;
+  let existing = existingId ? sessions.get(existingId) : undefined;
   if (existing) {
-    existing.owner = { ...owner };
+    const existingOwner = existing.owner.channel === 'ZALO' ? existing.owner : undefined;
+    if (existingOwner && existingOwner.oaId === owner.oaId && existingOwner.conversationSessionId !== owner.conversationSessionId) {
+      // A new 24-hour Zalo conversation starts a fresh order draft for the same customer.
+      deleteSession(existing.sessionId);
+      existing = undefined;
+      existingId = undefined;
+    }
+  }
+  if (existing) {
+    const existingOwner = existing.owner.channel === 'ZALO' ? existing.owner : undefined;
+    const intersects = Boolean(existingOwner && existingOwner.oaId === owner.oaId && existingOwner.conversationSessionId === owner.conversationSessionId &&
+      [existingOwner.customerId, ...(existingOwner.customerAliases || [])].some((id) => aliases.includes(id)));
+    if (!intersects) {
+      console.error('EXPRESS_SESSION_OWNER_CONFLICT');
+      throw new Error('EXPRESS_SESSION_OWNER_CONFLICT');
+    }
+    if (existingOwner) {
+      zaloOwnerSessions.delete(ownerKey(existingOwner));
+      existing.owner = { ...canonicalOwner };
+      zaloOwnerSessions.set(key, existing.sessionId);
+    }
     existing.updatedAt = Date.now();
-    for (const id of new Set([owner.customerId, owner.recipientUserId, ...linkedCustomerIds])) {
+    for (const id of aliases) {
       if (id) zaloAliasSessions.set(aliasKey(owner.oaId, id), existing.sessionId);
     }
     return { session: existing, isNewSession: false };
@@ -116,25 +162,27 @@ export function getOrCreateZaloSession(
 
   // A linked identifier may point at the previous 24-hour conversation. The
   // conversationSessionId is authoritative; remove that stale draft/token.
-  for (const id of new Set([owner.customerId, owner.recipientUserId, ...linkedCustomerIds])) {
+  for (const id of aliases) {
     if (!id) continue;
     const previousId = zaloAliasSessions.get(aliasKey(owner.oaId, id));
     if (previousId && previousId !== existingId) deleteSession(previousId);
   }
 
-  const session = newSession(randomUUID(), { ...owner });
+  const session = newSession(randomUUID(), canonicalOwner);
   sessions.set(session.sessionId, session);
   zaloOwnerSessions.set(key, session.sessionId);
-  for (const id of new Set([owner.customerId, owner.recipientUserId, ...linkedCustomerIds])) {
+  for (const id of aliases) {
     if (id) zaloAliasSessions.set(aliasKey(owner.oaId, id), session.sessionId);
   }
   return { session, isNewSession: true };
 }
 
-export function resetZaloSession(owner: Extract<ExpressSessionOwner, { channel: 'ZALO' }>, linkedCustomerIds: string[] = []): ExpressBasicSession {
-  const oldId = zaloOwnerSessions.get(ownerKey(owner));
-  if (oldId) deleteSession(oldId);
-  return getOrCreateZaloSession(owner, linkedCustomerIds).session;
+export async function resetZaloSession(owner: ZaloOwner, linkedCustomerIds: string[] = []): Promise<ExpressBasicSession> {
+  const current = getOrCreateZaloSession(owner, linkedCustomerIds).session;
+  return withSessionLock(current.sessionId, () => {
+    if (isCurrentSession(current)) deleteSession(current.sessionId);
+    return getOrCreateZaloSession(owner, linkedCustomerIds).session;
+  });
 }
 
 export function ensureFormToken(session: ExpressBasicSession, options: { register?: boolean } = {}): string {
@@ -145,11 +193,40 @@ export function ensureFormToken(session: ExpressBasicSession, options: { registe
 
 /** Apply a completed working copy and update token ownership atomically. */
 export function commitSessionChanges(target: ExpressBasicSession, working: ExpressBasicSession): void {
+  if (!isCurrentSession(target)) throw new Error('EXPRESS_SESSION_SUPERSEDED');
+  if (target.sessionId !== working.sessionId) throw new Error('EXPRESS_SESSION_ID_MISMATCH');
+  if (JSON.stringify(target.owner) !== JSON.stringify(working.owner)) throw new Error('EXPRESS_SESSION_OWNER_MISMATCH');
   const previousToken = target.formToken;
   const next = structuredClone(working);
   Object.assign(target, next);
   if (previousToken && previousToken !== target.formToken) tokenOwners.delete(previousToken);
-  if (target.formToken && target.status === 'ACTIVE') tokenOwners.set(target.formToken, target.sessionId);
+  if (target.formToken && target.status === 'ACTIVE' && isCurrentSession(target)) tokenOwners.set(target.formToken, target.sessionId);
+}
+
+/** Replace a closed order draft after an explicit new transport request, preserving its owner but issuing a fresh session ID. */
+export function replaceClosedSessionWithNewOrder(target: ExpressBasicSession, working: ExpressBasicSession): ExpressBasicSession {
+  if (!isCurrentSession(target)) throw new Error('EXPRESS_SESSION_SUPERSEDED');
+  if (target.status !== 'CLOSED' || working.status !== 'ACTIVE') throw new Error('EXPRESS_SESSION_NOT_CLOSED');
+  if (JSON.stringify(target.owner) !== JSON.stringify(working.owner)) throw new Error('EXPRESS_SESSION_OWNER_MISMATCH');
+  const replacement = structuredClone(working);
+  replacement.sessionId = randomUUID();
+  replacement.createdAt = Date.now();
+  replacement.updatedAt = Date.now();
+  if (target.formToken) tokenOwners.delete(target.formToken);
+  removeIndexes(target);
+  sessions.delete(target.sessionId);
+  idempotency.delete(target.sessionId);
+  sessions.set(replacement.sessionId, replacement);
+  if (replacement.owner.channel === 'WEB_TEST') {
+    experimentSessions.set(replacement.owner.experimentId, replacement.sessionId);
+  } else {
+    zaloOwnerSessions.set(ownerKey(replacement.owner), replacement.sessionId);
+    for (const alias of replacement.owner.customerAliases || [replacement.owner.customerId, replacement.owner.recipientUserId]) {
+      if (alias) zaloAliasSessions.set(aliasKey(replacement.owner.oaId, alias), replacement.sessionId);
+    }
+  }
+  if (replacement.formToken && replacement.status === 'ACTIVE') tokenOwners.set(replacement.formToken, replacement.sessionId);
+  return replacement;
 }
 
 export function getSessionByFormToken(token: string): ExpressBasicSession | undefined {
@@ -171,15 +248,16 @@ export function removeExperimentSession(experimentId: string): void {
   if (sessionId) deleteSession(sessionId);
 }
 
-export async function withSessionLock<T>(id: string, operation: () => Promise<T> | T): Promise<T> {
-  const key = resolveSessionId(id) || id;
-  const previous = locks.get(key) || Promise.resolve();
-  let release!: () => void;
-  const current = new Promise<void>((resolve) => { release = resolve; });
-  locks.set(key, current);
-  await previous;
-  try { return await operation(); }
-  finally { release(); if (locks.get(key) === current) locks.delete(key); }
+export async function resetExperimentSession(experimentId: string): Promise<void> {
+  const session = getExperimentSession(experimentId);
+  if (!session) return;
+  await withSessionLock(session.sessionId, () => {
+    if (getExperimentSession(experimentId) === session && isCurrentSession(session)) deleteSession(session.sessionId);
+  });
+}
+
+export function withSessionLock<T>(sessionId: string, operation: () => Promise<T> | T): Promise<T> {
+  return withRawLock(sessionId, operation);
 }
 
 export async function withExperimentSessionLock<T>(experimentId: string, operation: () => Promise<T> | T): Promise<T> {

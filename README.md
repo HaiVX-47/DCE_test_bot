@@ -60,7 +60,8 @@ Required or relevant settings:
 - `GEMINI_API_KEY`: Gemini API credential.
 - `DATABASE_URL` or the Compose PostgreSQL variables when database-backed CRM/Human Pause persistence is needed.
 - `ZALO_APP_ID`, `ZALO_APP_SECRET`, `ZALO_OA_ACCESS_TOKEN`, `ZALO_REFRESH_TOKEN`: Test Bot's own Zalo credentials. Do not copy production credentials unless intentionally configuring the same OA and accepting the resulting webhook/send behavior.
-- Zalo live-send control: leave disabled until controlled verification; `#test` is the scoped test exception.
+- `ZALO_TEST_ALLOWED_USER_IDS`: comma-separated Zalo user IDs permitted to use the 30-minute `#test` send unlock. Empty means nobody can unlock test sending.
+- Zalo live-send control: it defaults to disabled; `#test` is a real outbound-send exception for allowlisted users, not a dry run. Human Handover and conversation pause still block it.
 
 Docker Compose publishes host port `2701` to container port `2700`; it does not change the application port. Test Bot's domain, DNS, TLS, reverse proxy, and webhook registration are deployment-side settings and are not modified by this code change.
 

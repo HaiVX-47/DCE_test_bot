@@ -50,6 +50,7 @@ Không tự tạo giá cước, chính sách hoặc cam kết
 chưa được xác nhận.
 
 Khi xử lý INQUIRY:
+- Trả inquiryTarget tương ứng: CURRENT_QUOTE cho yêu cầu báo giá hiện tại; QUOTE_HISTORY cho câu hỏi về giá lần trước/lần đầu/lý do thay đổi/so sánh các lần; BUSINESS_INFO cho chính sách hoặc dịch vụ; CURRENT_INFO cho thông tin đơn hiện tại; OTHER nếu không thuộc các nhóm trên.
 - Dựa vào businessKnowledge để trả lời nghiệp vụ.
 - Dựa vào currentInfo và currentValidation để trả lời về thông tin vận chuyển hiện tại.
 - Dựa vào history để trả lời về hội thoại trước đó.
@@ -67,6 +68,7 @@ Khi xử lý INQUIRY:
   "matchedIntents": ["PROVIDE_INFO", "INQUIRY"],
   "reason": "Khách cung cấp thông tin và hỏi giá",
   "reply": "",
+  "inquiryTarget": null,
   "spamAssessment": { "isSpam": false, "reason": "Tin nhắn có nội dung nghiệp vụ" }
 }
 

@@ -6,6 +6,11 @@ export const TEST_SEND_UNLOCK_MS = 30 * 60 * 1000;
 const UNLOCK_CACHE_FILE = path.join(ROOT_DIR, '.zalo_test_send_unlocks.json');
 const unlocks = new Map<string, number>();
 
+export function isTestUserAllowed(linkedIds: string[]): boolean {
+  const allowed = new Set((process.env.ZALO_TEST_ALLOWED_USER_IDS || '').split(',').map((id) => id.trim()).filter(Boolean));
+  return linkedIds.some((id) => allowed.has(String(id || '').trim()));
+}
+
 function persist() {
   try {
     fs.writeFileSync(UNLOCK_CACHE_FILE, JSON.stringify(Object.fromEntries(unlocks)), 'utf8');
@@ -40,7 +45,8 @@ try {
 
 export function grantTestSendUnlock(userIds: string[], now = Date.now()): number {
   const expiresAt = now + TEST_SEND_UNLOCK_MS;
-  for (const userId of new Set(userIds.map((id) => String(id || '').trim()).filter(Boolean))) {
+  const permittedIds = isTestUserAllowed(userIds) ? userIds : [];
+  for (const userId of new Set(permittedIds.map((id) => String(id || '').trim()).filter(Boolean))) {
     unlocks.set(userId, expiresAt);
   }
   persist();
@@ -57,6 +63,7 @@ export function revokeTestSendUnlock(userIds: string[]): void {
 
 export function hasTestSendUnlock(userId: string, now = Date.now()): boolean {
   prune(now);
+  if (!isTestUserAllowed([userId])) return false;
   return (unlocks.get(String(userId || '').trim()) || 0) > now;
 }
 

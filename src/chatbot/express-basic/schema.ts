@@ -3,7 +3,7 @@ import { INTENT_PRIORITY } from './intent-priority';
 
 export const EXPRESS_BASIC_SCHEMA = {
   type: Type.OBJECT,
-  required: ['intent', 'matchedIntents', 'reason', 'reply', 'spamAssessment'],
+  required: ['intent', 'matchedIntents', 'reason', 'reply', 'spamAssessment', 'inquiryTarget'],
   properties: {
     intent: { type: Type.STRING, enum: [...INTENT_PRIORITY] },
     matchedIntents: {
@@ -15,6 +15,12 @@ export const EXPRESS_BASIC_SCHEMA = {
     },
     reason: { type: Type.STRING },
     reply: { type: Type.STRING },
+    inquiryTarget: {
+      type: Type.STRING,
+      enum: ['CURRENT_QUOTE', 'QUOTE_HISTORY', 'BUSINESS_INFO', 'CURRENT_INFO', 'OTHER'],
+      nullable: true,
+      description: 'Chỉ dùng khi intent là INQUIRY; xác định nguồn dữ liệu câu hỏi cần dùng.',
+    },
     spamAssessment: {
       type: Type.OBJECT,
       required: ['isSpam', 'reason'],

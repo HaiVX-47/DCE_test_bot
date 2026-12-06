@@ -6,13 +6,10 @@ import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking
 import { inMemoryCustomers } from '../../modules/customer/state';
 import { logZaloEvent } from '../../modules/zalo/events';
 import { ensureConversationControl } from './control';
+import { randomUUID } from 'node:crypto';
 
 export function generateChatSessionId(): string {
-  const date = new Date();
-  const d = String(date.getDate()).padStart(2, '0');
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const rand = Math.floor(1000 + Math.random() * 9000);
-  return `CHAT-${d}${m}-${rand}`;
+  return `CHAT-${randomUUID()}`;
 }
 
 export function isSessionExpired24h(sess?: ZaloUserSession | null, now = Date.now()): boolean {
@@ -20,6 +17,26 @@ export function isSessionExpired24h(sess?: ZaloUserSession | null, now = Date.no
   const startTs = sess.sessionStartedAt || sess.lastActive || 0;
   if (!startTs) return true;
   return now - startTs >= CHAT_SESSION_TTL_MS;
+}
+
+/** Read-only lookup: never creates a chat session or clears pause state. */
+export function findExistingConversationSession(
+  customerIds: string[],
+  expectedSessionId: string
+): ZaloUserSession | undefined {
+  for (const id of customerIds) {
+    const session = zaloUserSessions.get(String(id || '').trim());
+    if (session && session.sessionId === expectedSessionId && !isSessionExpired24h(session)) return session;
+  }
+  return undefined;
+}
+
+export function isAutomatedConversationPaused(customerIds: string[]): boolean {
+  for (const id of customerIds) {
+    const session = zaloUserSessions.get(String(id || '').trim());
+    if (session && !isSessionExpired24h(session) && session.isPaused) return true;
+  }
+  return false;
 }
 
 export function ensureActiveChatSession(
@@ -33,6 +50,7 @@ export function ensureActiveChatSession(
 ): { session: ZaloUserSession; isNewSession: boolean } {
   const now = Date.now();
   const allIds = Array.from(new Set([userId, ...(options?.linkedIds || []), ...getLinkedZaloIds(userId)].filter(Boolean)));
+  const canonicalCustomerId = allIds.slice().sort()[0] || userId;
 
   let existing: ZaloUserSession | undefined = zaloUserSessions.get(userId);
   if (!existing) {
@@ -54,6 +72,7 @@ export function ensureActiveChatSession(
         if (!Number.isNaN(startedMs) && now - startedMs < CHAT_SESSION_TTL_MS) {
           existing = {
             sessionId: cust.current_session_id,
+            canonicalCustomerId,
             sessionStartedAt: startedMs,
             history: [],
             currentInfo: cust.shipping_info || {},
@@ -73,9 +92,8 @@ export function ensureActiveChatSession(
     ensureConversationControl(existing);
     if (!existing.sessionId) existing.sessionId = generateChatSessionId();
     if (!existing.sessionStartedAt) existing.sessionStartedAt = existing.lastActive || now;
-    if (!zaloUserSessions.has(userId)) {
-      zaloUserSessions.set(userId, existing);
-    }
+    existing.canonicalCustomerId ||= canonicalCustomerId;
+    for (const id of allIds) zaloUserSessions.set(id, existing);
     return { session: existing, isNewSession: false };
   }
 
@@ -83,6 +101,7 @@ export function ensureActiveChatSession(
   const newSessionId = generateChatSessionId();
   const fresh: ZaloUserSession = {
     sessionId: newSessionId,
+    canonicalCustomerId,
     sessionStartedAt: now,
     history: [],
     currentInfo: options?.initialInfo ? JSON.parse(JSON.stringify(options.initialInfo)) : {},
@@ -93,7 +112,7 @@ export function ensureActiveChatSession(
     idleFollowUpSent: Boolean(options?.forceHumanTakeover),
     consecutiveSpamCount: 0, customerMessageCount: 0, isPaused: false, pauseReason: null, pausedAt: null, processedCustomerMessageIds: [],
   };
-  zaloUserSessions.set(userId, fresh);
+  for (const id of allIds) zaloUserSessions.set(id, fresh);
 
   for (const id of allIds) {
     if (id !== userId && zaloUserSessions.has(id)) {

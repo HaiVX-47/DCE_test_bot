@@ -10,6 +10,9 @@ export function constantTimeEquals(a: string, b: string): boolean {
 }
 
 export function validateConfiguration() {
+  if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSCODE?.trim()) {
+    console.warn('[Config] ADMIN_PASSCODE is missing. Admin APIs are locked.');
+  }
   if (!['disabled', 'access_only', 'local_owner'].includes(tokenMode)) {
     throw new Error('Unknown runtime.zalo.tokenMode');
   }

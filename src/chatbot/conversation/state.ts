@@ -6,6 +6,8 @@ export const CHAT_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface ZaloUserSession {
   sessionId?: string;
+  /** Stable primary identity for linked Zalo customer IDs, when known. */
+  canonicalCustomerId?: string;
   sessionStartedAt?: number;
   history: Array<{ role: 'user' | 'model'; content: string }>;
   currentInfo: any;

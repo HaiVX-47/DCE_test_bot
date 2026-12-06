@@ -8,12 +8,16 @@ import { sendZaloOATextRequest, probeZaloOAToken } from '../src/modules/zalo/mes
 import { grantTestSendUnlock, revokeTestSendUnlock, hasTestSendUnlock, TEST_SEND_UNLOCK_MS } from '../src/modules/zalo/messaging/test-send-unlock';
 import { wasRecentlySentByBot } from '../src/modules/zalo/messaging/outbound-tracking';
 import { setHumanPauseUntil, clearHumanPause } from '../src/chatbot/conversation/handover/pause';
+import { ensureActiveChatSession } from '../src/chatbot/conversation/service';
+import { zaloUserSessions } from '../src/chatbot/conversation/state';
 
 // Never send a real request; never persist a test unlock to disk.
 test('OA client gates all HTTP sends while preserving #test / #endtest and the fixed status probe', async (t) => {
   const calls: { url: string; init?: RequestInit }[] = [];
   const user = `unit-${randomUUID()}`;
   const other = `unit-${randomUUID()}`;
+  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
+  process.env.ZALO_TEST_ALLOWED_USER_IDS = user;
   t.mock.method(fs, 'writeFileSync', () => {});
   t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     calls.push({ url, init });
@@ -46,6 +50,8 @@ test('OA client gates all HTTP sends while preserving #test / #endtest and the f
   } finally {
     revokeTestSendUnlock([user, other]);
     setZaloLive(false);
+    if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
+    else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
   }
 });
 
@@ -63,5 +69,45 @@ test('human pause blocks every automatic purpose but allows an explicit CRM oper
   } finally {
     await clearHumanPause([user]);
     setZaloLive(false);
+  }
+});
+
+test('conversation spam/message pause blocks AI replies at the transport boundary', async (t) => {
+  const user = `conversation-pause-${randomUUID()}`;
+  const { session } = ensureActiveChatSession(user, { linkedIds: [user] });
+  session.isPaused = true;
+  const calls: unknown[] = [];
+  t.mock.method(globalThis, 'fetch', async (...args: unknown[]) => {
+    calls.push(args);
+    return new Response(JSON.stringify({ error: 0 }), { status: 200 });
+  });
+  setZaloLive(true);
+  try {
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'AI reply', 'AI_REPLY'), /ZALO_CONVERSATION_PAUSED/);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'follow up', 'AI_FOLLOW_UP'), /ZALO_CONVERSATION_PAUSED/);
+    assert.equal(calls.length, 0);
+  } finally {
+    zaloUserSessions.delete(user);
+    setZaloLive(false);
+  }
+});
+
+test('persisted test unlocks are ineffective outside the explicit allowlist', (t) => {
+  const user = `allowlist-${randomUUID()}`;
+  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
+  t.mock.method(fs, 'writeFileSync', () => {});
+  try {
+    delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
+    grantTestSendUnlock([user]);
+    assert.equal(hasTestSendUnlock(user), false);
+    process.env.ZALO_TEST_ALLOWED_USER_IDS = user;
+    grantTestSendUnlock([user]);
+    assert.equal(hasTestSendUnlock(user), true);
+    process.env.ZALO_TEST_ALLOWED_USER_IDS = `someone-else,${user}-other`;
+    assert.equal(hasTestSendUnlock(user), false);
+  } finally {
+    revokeTestSendUnlock([user]);
+    if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
+    else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
   }
 });

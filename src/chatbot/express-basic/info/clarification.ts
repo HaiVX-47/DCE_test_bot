@@ -4,6 +4,7 @@ import type { AITraceStep } from '../../../shared/types';
 import type { ExpressFormInput, FormValidationIssue } from '../../../modules/forms/express/types';
 import { INFORMATION_CLARIFICATION_SCHEMA } from './schema';
 import { INFORMATION_CLARIFICATION_SYSTEM } from './prompt';
+import { EXPRESS_BUSINESS_KNOWLEDGE } from '../knowledge';
 
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -14,7 +15,7 @@ export async function clarifyInformation(input: {
   call: ModelCall;
 }): Promise<{ reply: string; traceSteps: AITraceStep[]; systemError: boolean }> {
   const traceSteps: AITraceStep[] = [];
-  const modelInput = { customerMessage: input.customerMessage, acceptedDraft: input.draft, requiredClarifications: input.issues };
+  const modelInput = { customerMessage: input.customerMessage, acceptedDraft: input.draft, requiredClarifications: input.issues, businessKnowledge: EXPRESS_BUSINESS_KNOWLEDGE };
   const started = Date.now();
   try {
     const result = await input.call(INFORMATION_CLARIFICATION_SYSTEM, modelInput, INFORMATION_CLARIFICATION_SCHEMA, ThinkingLevel.MINIMAL);

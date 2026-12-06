@@ -119,6 +119,8 @@ test('a signed employee OA message reaches the authenticated Human Handover path
 
 test('duplicate signed #test message IDs do not reapply the command after a later #endtest', async () => {
   const customerId = `direct-dedupe-${Date.now()}`;
+  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
+  process.env.ZALO_TEST_ALLOWED_USER_IDS = customerId;
   const event = {
     app_id: APP_ID, event_name: 'user_send_text', timestamp: String(Date.now()),
     sender: { id: customerId }, user_id_by_app: customerId,
@@ -144,6 +146,8 @@ test('duplicate signed #test message IDs do not reapply the command after a late
   revokeTestSendUnlock([customerId]);
   zaloUserSessions.delete(customerId);
   inMemoryCustomers.delete(customerId);
+  if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
+  else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
 });
 
 test('signed bot outbound events are acknowledged and ignored instead of looping into chat', async () => {
@@ -187,8 +191,20 @@ test('Compose uses its default app/PostgreSQL network and deploy no longer creat
   assert.match(compose, /"2701:2700"/u);
   assert.match(compose, /pg_data:/u);
   assert.match(compose, /@postgres:2732/u);
+  assert.match(compose, /ADMIN_PASSCODE: \$\{ADMIN_PASSCODE:-\}/u);
+  assert.match(compose, /APP_URL: \$\{APP_URL:\?APP_URL must be configured\}/u);
+  assert.match(compose, /GEMINI_API_KEY: \$\{GEMINI_API_KEY:-\}/u);
+  assert.match(compose, /ZALO_APP_ID: \$\{ZALO_APP_ID:-\}/u);
+  assert.match(compose, /ZALO_APP_SECRET: \$\{ZALO_APP_SECRET:-\}/u);
+  assert.match(compose, /ZALO_OA_ACCESS_TOKEN: \$\{ZALO_OA_ACCESS_TOKEN:-\}/u);
+  assert.match(compose, /ZALO_REFRESH_TOKEN: \$\{ZALO_REFRESH_TOKEN:-\}/u);
+  assert.match(compose, /ZALO_TEST_ALLOWED_USER_IDS: \$\{ZALO_TEST_ALLOWED_USER_IDS:-\}/u);
   assert.doesNotMatch(compose, /dce-webhook-relay|ZALO_WEBHOOK_RELAY/u);
   assert.doesNotMatch(deploy, /dce-webhook-relay|docker network create/u);
+  assert.match(deploy, /cd ~\/dichung-ai-stack\/DCE_test_bot[\s\S]*?\[ ! -f \.env \]/u);
+  assert.match(deploy, /ADMIN_PASSCODE: MISSING/u);
+  assert.match(deploy, /ADMIN_PASSCODE: CONFIGURED/u);
+  assert.doesNotMatch(deploy, /cp\s+.*\.env|scp\s+.*\.env/u);
 });
 
 test('public URLs derive from APP_URL and production admin APIs fail closed without authorization', () => {
