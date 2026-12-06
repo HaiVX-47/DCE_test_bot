@@ -20,7 +20,9 @@ test('direct OA webhook authentication validates the Zalo signature using raw JS
   const timestamp = '1700000000000';
   const secret = 'test-secret';
   const signature = createHash('sha256').update(appId + body.toString('utf8') + timestamp + secret).digest('hex');
-  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), rawBody: body, signature, appSecret: secret }), true);
-  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), rawBody: body, signature: '0'.repeat(64), appSecret: secret }), false);
-  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), rawBody: body, signature, appSecret: '' }), false);
+  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), rawBody: body, signature: `mac = ${signature}`, appSecret: secret, expectedAppId: appId }), true);
+  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), rawBody: body, signature: '0'.repeat(64), appSecret: secret, expectedAppId: appId }), false);
+  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), rawBody: body, signature, appSecret: '', expectedAppId: appId }), false);
+  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), rawBody: body, signature, appSecret: secret, expectedAppId: 'other-app' }), false);
+  assert.equal(verifyZaloWebhookSignature({ payload: JSON.parse(body.toString()), signature, appSecret: secret, expectedAppId: appId }), false);
 });

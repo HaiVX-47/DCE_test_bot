@@ -70,6 +70,14 @@ export interface AITrace {
   reason: string;
   elapsedMs: number;
   steps: AITraceStep[];
+  architecture?: string;
+  intent?: string;
+  replySource?: 'RULE_BASE' | 'GEMINI' | 'RULE_FALLBACK';
+  thinkingLevel?: string;
+  thoughtsTokenCount?: number | null;
+  promptTokenCount?: number | null;
+  candidatesTokenCount?: number | null;
+  totalTokenCount?: number | null;
 }
 export interface LegacyAITrace {
   source: AITraceSource;
@@ -86,6 +94,7 @@ export interface ChatMessage {
   aiTrace?: AITrace;
   replyToId?: string;
   quickReplies?: string[];
+  formPath?: string;
 }
 
 export interface RoutingConfig {

@@ -7,6 +7,9 @@ import { logZaloEvent } from '../../../modules/zalo/events';
 import { recordCrmInteraction } from '../../../modules/customer/service';
 import { HUMAN_PAUSE_MS, getHumanPauseUntil, setHumanPauseUntil } from './pause';
 import { invalidateConversationGeneration } from '../locks';
+import { getOrCreateZaloSession } from '../../express-basic/session';
+import type { ExpressSessionOwner } from '../../express-basic/types';
+import { expressDraftToCrmInfo } from '../../express-basic/crm-adapter';
 
 export interface OAAdminIntervention {
   eventName: string;
@@ -144,7 +147,22 @@ export async function handleOAIntervention(event: OAAdminIntervention): Promise<
   }
 
   const text = typeof event.message?.text === 'string' ? event.message.text : `[Nhân viên gửi ${event.eventName.replace(/^oa_send_/i, '')}]`;
-  await recordCrmInteraction(recipientId, 'agent', text, session.currentInfo, 'Tư vấn viên (Zalo OA)', session.sessionId);
+  const expressOwner: Extract<ExpressSessionOwner, { channel: 'ZALO' }> = {
+    channel: 'ZALO',
+    oaId: normalizeZaloId(event.oaId) || 'default-oa',
+    customerId: recipientId,
+    recipientUserId: recipientId,
+    conversationSessionId: String(session.sessionId || ''),
+  };
+  const expressSessionResult = getOrCreateZaloSession(expressOwner, customerIds);
+  const expressSession = expressSessionResult.session;
+  if (expressSessionResult.isNewSession && session.history.length) {
+    expressSession.history = session.history.slice(-20).map((entry) => ({ role: entry.role, content: entry.content }));
+  }
+  expressSession.history.push({ role: 'model', content: `[Tin nhắn nhân viên/OPS — không phải dữ liệu khách xác nhận] ${text}` });
+  if (expressSession.history.length > 40) expressSession.history.splice(0, expressSession.history.length - 40);
+  expressSession.updatedAt = Date.now();
+  await recordCrmInteraction(recipientId, 'agent', text, expressDraftToCrmInfo(expressSession.draft), 'Tư vấn viên (Zalo OA)', session.sessionId);
   saveSessionsCache();
   if (paused) {
     const action = hadActivePauseInMemory ? 'EXTENDED' : 'STARTED';

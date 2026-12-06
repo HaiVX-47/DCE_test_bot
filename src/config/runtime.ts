@@ -13,7 +13,6 @@ export const runtime = {
     live: true,
     tokenMode: 'local_owner' as TokenMode,
     refresh: true,
-    idleFollowUp: true,
   },
   chatbot: {
     rideModel: 'gemini-3.1-flash-lite',

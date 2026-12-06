@@ -13,15 +13,7 @@ import {
 import type { AITraceStep, ChatMessage } from '../../../shared/types';
 import { copyTraceText, formatTraceTurn, MAX_COPIED_TURNS, type TraceTurn } from '../../trace-copy';
 
-export type ExperimentMode = 'main_test' | 'default' | 'passenger' | 'cargo' | 'tour';
-
-const MODE_LABELS: Record<ExperimentMode, string> = {
-  main_test: 'Chat chính thử nghiệm · Luồng Zalo Express',
-  default: '2 · Thử nghiệm mặc định / Multi-service',
-  passenger: '3 · Chuyển người',
-  cargo: '4 · Chuyển hàng',
-  tour: '5 · Tour',
-};
+const MODE_LABEL = 'Chat chính thử nghiệm · Express Basic';
 
 const NODE_LABELS: Record<string, string> = {
   passenger_agent: 'Điều phối chatbot chuyển người',
@@ -40,6 +32,24 @@ const NODE_LABELS: Record<string, string> = {
   collect_booking_details: 'Thu thập thông tin booking',
   web_request: 'Gửi yêu cầu tới backend',
   express_agent: 'Express Agent mới',
+  express_basic: 'Khởi chạy Express Basic cô lập',
+  rule_base_reply: 'Nguồn câu trả lời theo intent',
+  gemini_intent: 'Gemini phân loại intent',
+  intent_handler: 'Xử lý intent theo Rule Base',
+  express_form_sent: 'Đề xuất form Express',
+  express_form_already_sent: 'Form đã được đề xuất trước đó',
+  express_information_extraction: 'Thông tin Gemini trích xuất',
+  express_validation: 'Rule Base kiểm tra dữ liệu',
+  info_extraction: 'Gemini trích xuất dữ liệu vận chuyển',
+  info_validation: 'Rule Base kiểm tra kết quả trích xuất',
+  info_repair: 'Gemini sửa các trường bị từ chối',
+  info_repair_validation: 'Rule Base kiểm tra dữ liệu đã sửa',
+  draft_update: 'Lưu các trường hợp lệ vào draft',
+  order_completeness: 'Kiểm tra draft đã đủ thông tin',
+  info_clarification: 'Gemini hỏi các trường còn thiếu',
+  express_knowledge_reply: 'Gemini trả lời theo knowledge',
+  express_session_closed: 'Đóng phiên thử nghiệm',
+  session_update: 'Cập nhật phiên RAM riêng',
   gemini_request: 'INPUT · Gửi request tới Gemini',
   gemini_response: 'OUTPUT · Gemini trả về',
   tool_input: 'INPUT · Tham số Gemini gửi vào tool',
@@ -90,14 +100,12 @@ const TRACE_REASONS: Record<string, string> = {
 interface ExperimentChatPanelProps {
   messages: ChatMessage[];
   isLoading: boolean;
-  mode: ExperimentMode;
   onSendMessage: (text: string) => void;
   onReset: () => void;
-  isOpsActive: boolean;
-  onOpenOps: () => void;
+  closed?: boolean;
 }
 
-function makeTraceTurns(messages: ChatMessage[], mode: ExperimentMode): TraceTurn[] {
+function makeTraceTurns(messages: ChatMessage[]): TraceTurn[] {
   const traceMessages = messages.filter((message) => message.aiTrace);
   return traceMessages.map((reply, index) => {
     const customerMessage = reply.replyToId
@@ -106,9 +114,7 @@ function makeTraceTurns(messages: ChatMessage[], mode: ExperimentMode): TraceTur
     const user: ChatMessage = customerMessage || {
       id: 'trace-event-' + reply.id,
       sender: 'system',
-      text: mode === 'passenger'
-        ? 'Tác vụ nền: kiểm tra booking hoặc ghép đối tác.'
-        : 'Tác vụ chatbot không gắn với một tin nhắn khách cụ thể.',
+        text: 'Tác vụ chatbot Express Basic không gắn với một tin nhắn khách cụ thể.',
       timestamp: reply.timestamp,
     };
     return { index: index + 1, user, reply };
@@ -123,11 +129,9 @@ async function writeTrace(text: string, container: HTMLDialogElement | null): Pr
 export const ExperimentChatPanel: React.FC<ExperimentChatPanelProps> = ({
   messages,
   isLoading,
-  mode,
   onSendMessage,
   onReset,
-  isOpsActive,
-  onOpenOps,
+  closed = false,
 }) => {
   const [inputText, setInputText] = useState('');
   const [isTraceOpen, setIsTraceOpen] = useState(false);
@@ -136,8 +140,8 @@ export const ExperimentChatPanel: React.FC<ExperimentChatPanelProps> = ({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const traceDialogRef = useRef<HTMLDialogElement>(null);
   const traceButtonRef = useRef<HTMLButtonElement>(null);
-  const selectedMode = MODE_LABELS[mode];
-  const traceTurns = makeTraceTurns(messages, mode);
+  const selectedMode = MODE_LABEL;
+  const traceTurns = makeTraceTurns(messages);
   const copiedTurns = traceTurns.slice(-MAX_COPIED_TURNS);
 
   useEffect(() => {
@@ -198,11 +202,7 @@ export const ExperimentChatPanel: React.FC<ExperimentChatPanelProps> = ({
       </header>
 
       <div className="border-b border-slate-200 bg-white px-4 py-2">
-        <p className="text-[11px] text-slate-500">{mode === 'main_test' ? 'Cùng pipeline Express của chat Zalo thật · channel=zalo · hội thoại và dữ liệu được cô lập, không gửi tin ra OA.' : mode === 'default' ? 'Pipeline đa dịch vụ hiện tại · channel=web.' : mode === 'passenger' ? 'Pipeline chuyển người riêng · booking/ghép đối tác đang ở chế độ thử nghiệm.' : mode === 'cargo' ? 'Pipeline chuyển hàng riêng · dữ liệu hội thoại tách khỏi các vùng khác.' : 'Pipeline Tour · Gemini xử lý.'}</p>
-        {isOpsActive && <div className="mt-2 flex items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-          <span>Ops đã tiếp quản. Bot tạm dừng trả lời; tin nhắn tiếp theo của khách sẽ chuyển vào khung Ops.</span>
-          <button type="button" onClick={onOpenOps} className="shrink-0 rounded-lg bg-amber-700 px-3 py-1.5 font-semibold text-white hover:bg-amber-800">Mở khung Ops</button>
-        </div>}
+        <p className="text-[11px] text-slate-500">Express Basic dùng chung lõi xử lý với Zalo OA; khung này chạy độc lập và không gửi tin ra OA.</p>
       </div>
 
       <div className="flex-1 space-y-4 overflow-y-auto bg-slate-50/70 p-4" aria-live="polite">
@@ -214,6 +214,7 @@ export const ExperimentChatPanel: React.FC<ExperimentChatPanelProps> = ({
               <div className={'max-w-[88%] space-y-1 ' + (isBot ? '' : 'order-first')}>
                 <div className={'whitespace-pre-wrap break-words rounded-2xl p-3.5 text-sm leading-relaxed shadow-xs ' + (message.sender === 'agent' ? 'rounded-tl-sm border border-emerald-200 bg-emerald-50 text-slate-800' : isBot ? 'rounded-tl-sm border border-slate-200 bg-white text-slate-800' : 'rounded-tr-sm bg-violet-700 text-white')}>
                   {message.text}
+                  {message.formPath?.startsWith('/form/express?t=') && <a href={message.formPath} target="_blank" rel="noopener noreferrer" className="mt-3 inline-flex rounded-lg bg-violet-700 px-3 py-2 font-semibold text-white underline-offset-2 hover:bg-violet-800 hover:underline">Mở biểu mẫu gửi hàng</a>}
                 </div>
                 <div className={'px-1 text-[10px] text-slate-400 ' + (isBot ? 'text-left' : 'text-right')}>{message.sender === 'agent' ? 'Ops · ' : ''}{message.timestamp}</div>
               </div>
@@ -221,7 +222,8 @@ export const ExperimentChatPanel: React.FC<ExperimentChatPanelProps> = ({
             </div>
           );
         })}
-        {isLoading && !isOpsActive && <div className="flex items-center gap-2 pl-10 text-xs text-slate-500"><span className="h-2 w-2 animate-pulse rounded-full bg-violet-500" />Bot đang soạn tin nhắn…</div>}
+        {closed && <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">Phiên Express Basic đã kết thúc. Hãy Reset để bắt đầu phiên thử mới.</div>}
+        {isLoading && <div className="flex items-center gap-2 pl-10 text-xs text-slate-500"><span className="h-2 w-2 animate-pulse rounded-full bg-violet-500" />Bot đang soạn tin nhắn…</div>}
         <div ref={messagesEndRef} />
       </div>
 
@@ -230,11 +232,12 @@ export const ExperimentChatPanel: React.FC<ExperimentChatPanelProps> = ({
           <input
             value={inputText}
             onChange={(event) => setInputText(event.target.value)}
-            placeholder={isOpsActive ? 'Nhập tin nhắn tiếp theo của khách…' : 'Nhập tin nhắn để thử nghiệm…'}
+            placeholder={closed ? 'Phiên đã kết thúc — hãy Reset để thử lại' : 'Nhập tin nhắn để thử nghiệm…'}
             aria-label="Tin nhắn thử nghiệm"
+            disabled={closed}
             className="min-w-0 flex-1 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm text-slate-800 outline-hidden transition-all placeholder:text-slate-400 focus:border-violet-500 focus:bg-white focus:ring-2 focus:ring-violet-100"
           />
-          <button type="submit" disabled={isLoading || !inputText.trim()} className="rounded-xl bg-violet-700 p-3 text-white shadow-sm transition-colors hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-50" title={isOpsActive ? 'Chuyển tin khách tới Ops' : 'Gửi tin nhắn'}>
+          <button type="submit" disabled={isLoading || closed || !inputText.trim()} className="rounded-xl bg-violet-700 p-3 text-white shadow-sm transition-colors hover:bg-violet-800 disabled:cursor-not-allowed disabled:opacity-50" title="Gửi tin nhắn">
             <Send className="h-5 w-5" />
           </button>
         </div>
@@ -284,6 +287,11 @@ export const ExperimentChatPanel: React.FC<ExperimentChatPanelProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <span className="font-semibold text-slate-600">Luồng {turn.index} · {turn.reply.timestamp}</span>
                   {trace && <span className="rounded-full bg-violet-100 px-2 py-1 font-semibold text-violet-800">{trace.source === 'gemini' ? 'Gemini' : trace.source === 'rule' ? 'Rule-based' : trace.source === 'error' ? 'Lỗi' : 'Rule fallback'}</span>}
+                  {trace?.architecture && <span className="rounded-full bg-blue-100 px-2 py-1 font-semibold text-blue-800">{trace.architecture}</span>}
+                  {trace?.intent && <span className="rounded-full bg-emerald-100 px-2 py-1 font-semibold text-emerald-800">{trace.intent}</span>}
+                  {trace?.replySource && <span className="rounded-full bg-amber-100 px-2 py-1 font-semibold text-amber-800">Reply: {trace.replySource}</span>}
+                  {trace?.thinkingLevel && <span className="rounded-full bg-slate-100 px-2 py-1 font-mono text-slate-700">Thinking: {trace.thinkingLevel}</span>}
+                  {trace && <span className="rounded-full bg-slate-100 px-2 py-1 font-mono text-slate-700">Tokens P:{trace.promptTokenCount ?? '—'} C:{trace.candidatesTokenCount ?? '—'} T:{trace.totalTokenCount ?? '—'} thoughts:{trace.thoughtsTokenCount ?? '—'}</span>}
                   {trace && <span className="ml-auto font-mono text-slate-500">{trace.elapsedMs} ms</span>}
                 </div>
                 <p className="break-words whitespace-pre-wrap text-sm"><span className="font-semibold text-blue-700">{turn.user.sender === 'system' ? 'Tác vụ: ' : 'Khách: '}</span>{turn.user.text}</p>

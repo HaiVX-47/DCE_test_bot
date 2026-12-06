@@ -78,14 +78,16 @@ router.get('/api/zalo/oauth/callback', async (req: Request, res: Response) => {
     `);
   }
 
-  let codeVerifier: string | undefined;
-  if (state && typeof state === 'string') {
-    const cached = oauthStateMap.get(state);
-    if (cached) {
-      codeVerifier = cached.codeVerifier;
-      oauthStateMap.delete(state);
-    }
+  if (typeof state !== 'string' || !state) {
+    return res.status(400).send('OAuth state không hợp lệ hoặc đã hết hạn.');
   }
+  const cachedState = oauthStateMap.get(state);
+  if (!cachedState || Date.now() - cachedState.createdAt > 15 * 60 * 1000) {
+    oauthStateMap.delete(state);
+    return res.status(400).send('OAuth state không hợp lệ hoặc đã hết hạn.');
+  }
+  const codeVerifier = cachedState.codeVerifier;
+  oauthStateMap.delete(state);
 
   try {
     const bodyParams = new URLSearchParams({

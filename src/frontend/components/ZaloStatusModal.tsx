@@ -92,7 +92,7 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
   const [accountNameInput, setAccountNameInput] = useState('DI CHUNG EXPRESS');
   const [isSavingPayment, setIsSavingPayment] = useState(false);
   const [znsTemplateIdInput, setZnsTemplateIdInput] = useState('');
-  const [asteriskWebhookUrl, setAsteriskWebhookUrl] = useState('https://ai.dichung.vn/api/asterisk/incoming-call');
+  const [asteriskWebhookUrl, setAsteriskWebhookUrl] = useState(() => `${window.location.origin}/api/asterisk/incoming-call`);
   const [asteriskCalls, setAsteriskCalls] = useState<Array<{ id: string; normalizedPhone: string; channelUsed: string; status: string; createdAt: string }>>([]);
   const [isSavingAsterisk, setIsSavingAsterisk] = useState(false);
   const [actionMessage, setActionMessage] = useState<{ text: string; isError: boolean } | null>(null);

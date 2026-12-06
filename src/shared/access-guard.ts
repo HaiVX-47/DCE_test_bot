@@ -39,7 +39,9 @@ export function extractAdminPasscodeFromRequest(req: Request): string {
 }
 
 export function isAdminAuthorized(req: Request): boolean {
-  if (!adminPasscode) return true;
+  // Keep developer-local setup convenient, but never expose admin APIs without
+  // a configured passcode when the service is reachable over the public tunnel.
+  if (!adminPasscode) return process.env.NODE_ENV !== 'production';
   const supplied = extractAdminPasscodeFromRequest(req);
   if (!supplied) return false;
   return constantTimeEquals(supplied, adminPasscode);
@@ -49,7 +51,7 @@ function requiresAdminAuth(pathNormalized: string): boolean {
   if (
     pathNormalized.startsWith('/api/crm') ||
     pathNormalized.startsWith('/api/config') ||
-    pathNormalized === '/api/express-agent/playground' ||
+    pathNormalized.startsWith('/api/express-basic/') ||
     pathNormalized.startsWith('/api/ops') ||
     pathNormalized.startsWith('/api/db') ||
     pathNormalized.startsWith('/api/dispatch') ||
@@ -92,7 +94,17 @@ export function accessGuard(
     });
   }
 
-  if (adminPasscode && requiresAdminAuth(p) && !isAdminAuthorized(req)) {
+  // Zalo redirects the browser directly to this one-time callback, so it
+  // cannot carry the CRM passcode header. The route itself requires a live,
+  // unexpired OAuth state issued by /login.
+  const oneTimeZaloOAuthCallback = p === '/api/zalo/oauth/callback';
+  if (requiresAdminAuth(p) && !oneTimeZaloOAuthCallback && !isAdminAuthorized(req)) {
+    if (!adminPasscode) {
+      return res.status(503).json({
+        error: 'ADMIN_AUTH_NOT_CONFIGURED',
+        message: 'API quản trị đang khóa vì chưa cấu hình ADMIN_PASSCODE.',
+      });
+    }
     return res.status(401).json({
       error: 'ADMIN_AUTH_REQUIRED',
       message: 'Cần xác thực mật khẩu quản trị (ADMIN_PASSCODE) để truy cập mục này.',

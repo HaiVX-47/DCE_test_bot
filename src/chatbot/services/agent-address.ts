@@ -1,4 +1,4 @@
-import { parseGoogleMapsLocation } from '../../shared/data/vnAdministrative';
+import { extractGoogleMapsMetadata, parseGoogleMapsLocation } from '../../shared/data/vnAdministrative';
 import { cleanAddressText } from '../extraction/express';
 import { addressRefines, norm, provinceOf, resolveAddressForDraft } from '../validation/field-check';
 import { normalizeAddress } from './address';
@@ -69,7 +69,14 @@ export async function resolveAgentAddress(rawInput: string, side: AgentAddressSi
   const isUrl = /https?:\/\//iu.test(rawAddress);
   const maps = isUrl ? await expandMapsUrl(rawAddress) : null;
   if (isUrl && !maps) return base({ status: 'INVALID', reason: 'MAPS_URL_NOT_ALLOWLISTED' });
-  const mapsResolution = maps ? { lookup: 'DCE local Maps parser and address data', followedUrls: maps.followed, finalUrl: maps.url.href, parserMatched: Boolean(parseGoogleMapsLocation(maps.url.href)) } : undefined;
+  const mapsMetadata = maps ? extractGoogleMapsMetadata(maps.url.href) : undefined;
+  const mapsResolution = maps ? {
+    lookup: 'DCE local Maps parser and address data',
+    followedUrls: maps.followed,
+    finalUrl: maps.url.href,
+    parserMatched: Boolean(parseGoogleMapsLocation(maps.url.href) || mapsMetadata?.placeName),
+    ...(mapsMetadata ? { metadata: mapsMetadata } : {}),
+  } : undefined;
   const mapsInput = maps?.url.href || rawAddress;
   const parsed = parseGoogleMapsLocation(mapsInput);
   if (parsed?.address) {

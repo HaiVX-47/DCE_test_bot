@@ -337,15 +337,109 @@ export const GEO_COORDINATE_AREAS: GeoCoordinateArea[] = [
   },
 ];
 
-// Parse Google Maps URLs, Pins, and Coordinates into standard textual addresses
+export interface GoogleMapsMetadata {
+  placeName: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  coordinateSource: 'PLACE' | 'QUERY' | 'VIEWPORT' | null;
+  areaHint: string | null;
+}
+
+function decodeMapsText(value: string): string {
+  try { return decodeURIComponent(value.replace(/\+/gu, ' ')).trim(); }
+  catch { return value.replace(/\+/gu, ' ').trim(); }
+}
+
+function coordinateAreaHint(latitude: number | null, longitude: number | null): string | null {
+  if (latitude === null || longitude === null) return null;
+  const area = GEO_COORDINATE_AREAS.find((candidate) =>
+    latitude >= candidate.minLat && latitude <= candidate.maxLat &&
+    longitude >= candidate.minLng && longitude <= candidate.maxLng,
+  );
+  return area?.address || null;
+}
+
+/** Extract place text and distinguish a selected place/query point from a map viewport center. */
+export function extractGoogleMapsMetadata(input: string, fallbackAddress: string | null = null): GoogleMapsMetadata {
+  const result: GoogleMapsMetadata = {
+    placeName: fallbackAddress?.trim() || null,
+    latitude: null,
+    longitude: null,
+    coordinateSource: null,
+    areaHint: null,
+  };
+  if (!input || typeof input !== 'string') return result;
+
+  let url: URL | null = null;
+  try {
+    const candidate = new URL(input.trim());
+    const host = candidate.hostname.toLowerCase();
+    const allowed = ['maps.app.goo.gl', 'goo.gl', 'maps.google.com', 'www.google.com', 'www.google.com.vn', 'maps.google.com.vn', 'google.com', 'google.com.vn'];
+    if (candidate.protocol === 'https:' && allowed.includes(host)) url = candidate;
+  } catch { /* plain coordinates are also accepted by this local metadata helper */ }
+
+  const coordinate = (lat: string, lng: string, source: NonNullable<GoogleMapsMetadata['coordinateSource']>) => {
+    const latitude = Number(lat);
+    const longitude = Number(lng);
+    if (Number.isFinite(latitude) && Number.isFinite(longitude) && Math.abs(latitude) <= 90 && Math.abs(longitude) <= 180) {
+      result.latitude = latitude;
+      result.longitude = longitude;
+      result.coordinateSource = source;
+    }
+  };
+
+  if (url) {
+    const placePath = url.pathname.match(/\/maps\/(?:place|search)\/([^/]+)/iu);
+    if (placePath?.[1]) {
+      const decoded = decodeMapsText(placePath[1]);
+      if (decoded.length > 1 && !/^-?\d+(?:\.\d+)?[, ]+-?\d/iu.test(decoded)) result.placeName = decoded;
+    }
+    if (!result.placeName || result.placeName === fallbackAddress) {
+      for (const key of ['q', 'query', 'destination', 'place']) {
+        const value = url.searchParams.get(key);
+        if (value && !/^-?\d+(?:\.\d+)?[, ]+-?\d/iu.test(value.trim())) {
+          result.placeName = value.trim();
+          break;
+        }
+      }
+    }
+
+    // !3d/!4d encode the selected place point. Treat this ahead of q= and @.
+    const placePoint = input.match(/!3d(-?\d{1,2}(?:\.\d+)?)!4d(-?\d{1,3}(?:\.\d+)?)/iu);
+    const queryValue = url.searchParams.get('q') || url.searchParams.get('query');
+    const queryPoint = queryValue?.match(/^\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*$/u);
+    const viewport = input.match(/@(-?\d{1,2}(?:\.\d+)?),\s*(-?\d{1,3}(?:\.\d+)?)/u);
+    if (placePoint) coordinate(placePoint[1], placePoint[2], 'PLACE');
+    else if (queryPoint) coordinate(queryPoint[1], queryPoint[2], 'QUERY');
+    else if (viewport) coordinate(viewport[1], viewport[2], 'VIEWPORT');
+  } else {
+    const point = input.trim().match(/^(?:loc:)?\s*(-?\d{1,2}\.\d{3,8})\s*,\s*(-?\d{1,3}\.\d{3,8})\s*$/iu);
+    if (point) coordinate(point[1], point[2], 'QUERY');
+  }
+
+  result.areaHint = coordinateAreaHint(result.latitude, result.longitude);
+  return result;
+}
+
+// Parse Google Maps URLs, Pins, and Coordinates into standard textual addresses.
+// Place text is retained before any broad coordinate-based area hint is considered.
 export function parseGoogleMapsLocation(input: string): { address: string; hasWardCommune: boolean } | null {
   if (!input || typeof input !== 'string') return null;
   const trimmed = input.trim();
+  const metadata = extractGoogleMapsMetadata(trimmed);
+
+  if (metadata.placeName) {
+    const hasExplicitWard = /(?:^|[,\s])(?:phường|xã|thị trấn|p\.|x\.)\s+[\p{L}\d]/iu.test(metadata.placeName);
+    return { address: metadata.placeName, hasWardCommune: hasExplicitWard };
+  }
 
   // 1. Coordinates match (e.g., 20.8542, 106.6578 or @20.8542,106.6578 or q=20.8542,106.6578)
-  const coordMatch =
-    trimmed.match(/(?:@|q=|loc:)?(-?\d{1,2}\.\d{3,8})[,\s]+(-?\d{1,3}\.\d{3,8})/i) ||
-    trimmed.match(/\b(\d{1,2}\.\d{3,8})\s*,\s*(\d{1,3}\.\d{3,8})\b/);
+  const coordMatch = metadata.coordinateSource === 'VIEWPORT'
+    ? null
+    : metadata.latitude !== null && metadata.longitude !== null
+      ? [trimmed, String(metadata.latitude), String(metadata.longitude)] as RegExpMatchArray
+      : trimmed.match(/(?:@|q=|loc:)?(-?\d{1,2}\.\d{3,8})[,\s]+(-?\d{1,3}\.\d{3,8})/i) ||
+        trimmed.match(/\b(\d{1,2}\.\d{3,8})\s*,\s*(\d{1,3}\.\d{3,8})\b/);
 
   if (coordMatch) {
     const lat = parseFloat(coordMatch[1]);

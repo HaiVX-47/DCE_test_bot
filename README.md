@@ -1,206 +1,108 @@
-# 📦 Đi Chung Express ShipBot (`DCE_shipbot`) — Unified Multi-Agent AI & Logistics Orchestrator
+# Đi Chung Express Test Bot
 
-[![Node.js CI](https://img.shields.io/badge/Node.js-v22+-green.svg)](https://nodejs.org)
-[![TypeScript](https://img.shields.io/badge/TypeScript-Strict-blue.svg)](https://www.typescriptlang.org/)
-[![React](https://img.shields.io/badge/React-19-61dafb.svg)](https://react.dev/)
-[![Gemini API](https://img.shields.io/badge/Google%20GenAI-Gemini%20Flash-orange.svg)](https://ai.google.dev/)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Docker%20shipbot--db-336791.svg)](https://www.postgresql.org/)
-[![Zalo OA](https://img.shields.io/badge/Zalo%20OA-OpenAPI%20v4-0068ff.svg)](https://developers.zalo.me/)
-[![Deploy](https://img.shields.io/badge/Deploy-VPS%20Linux%20%2B%20Docker-2496ed.svg)](https://ai.dichung.vn)
+Test Bot uses **Express Basic** as its customer conversation core for both the Web experiment and authenticated Zalo OA messages. The two channels share processing rules and pricing code, but never share session data. This repository is separate from `DCE_shipbot` production; this guide and its commands apply only to Test Bot.
 
-Hệ thống AI Agent CSKH và **Master Multi-Agent Logistics Orchestrator** cho **Đi Chung Express** (`dichung.vn` / `dichungexpress.com`), vận hành tại **[https://ai.dichung.vn](https://ai.dichung.vn)**. Kiến trúc được tổ chức theo mô hình tách biệt hoàn toàn **Server / Nghiệp vụ (`src/modules`)**, **AI Sub-Agents (`src/chatbot/agents`)**, **Master Orchestrator 15 trạng thái (`src/orchestrator`)**, **Database PostgreSQL (`src/database`)** và **React 19 Frontend (`src/frontend`)**.
-
----
-
-## 🌟 Điểm Nổi Bật & Tính Năng Đã Hoàn Thiện
-
-### 1. Tiếp Nhận Đa Kênh & Tách Biệt Kênh Zalo vs Web
-- **Zalo OA vào thẳng Chuyển phát hàng (`express`)**: Khách nhắn qua Zalo OA đi thẳng vào luồng thu thập 4 thông tin cốt lõi (*Địa chỉ lấy hàng, Địa chỉ giao hàng, Thông tin hàng, Thời gian giao nhận*), **không hiển thị `GROUP_MENU`**.
-- **Web Chat (`/api/chat`) đa dịch vụ**: Giữ menu phân nhóm dịch vụ (`Chuyển người: Đặt xe / Thuê xe`, `Chuyển hàng: Chuyển phát nhanh / Thuê xe tải`, `Du lịch: Tour / Khách sạn`).
-- **Tổng đài Asterisk VoIP $\rightarrow$ Zalo OA ([ASTERISK_INTEGRATION.md](ASTERISK_INTEGRATION.md))**: Tiếp nhận webhook `CallerID` tại `/api/asterisk/incoming-call`, khởi tạo lời chào Zalo OA/ZNS đồng bộ với phiên chat 24h và tôn trọng trạng thái handover.
-- **Dịch ngược địa chính & Chống ghi đè thông tin**: Chuẩn hóa địa danh/link Google Maps tới cấp Phường/Xã theo [`src/shared/data/vnAdministrative.ts`](src/shared/data/vnAdministrative.ts); lọc các câu cảm thán, giục nhanh, hỏi đáp trong [`src/chatbot/extraction/express.ts`](src/chatbot/extraction/express.ts) để không ghi đè nhầm địa chỉ/thời gian.
-
-### 2. Phiên Chat Cố Định 24 Giờ & Handover Chính Xác
-- Mỗi khách hàng được cấp một **Mã phiên cố định 24h (`CHAT-DDMM-XXXX`)** tính từ tin nhắn mở đầu phiên ([`src/chatbot/conversation/service.ts`](src/chatbot/conversation/service.ts)).
-- **Đồng bộ Zalo ID Alias**: Tự động liên kết hai chiều `user_id_by_app <-> sender.id / recipient.id` ([`src/modules/zalo/messaging/outbound-tracking.ts`](src/modules/zalo/messaging/outbound-tracking.ts)).
-- **Human Handover 30 phút**: Tin nhắn OA đã xác thực có `sender.admin_id`, tin CRM gửi tay hoặc tin khách trong thời gian tiếp quản đặt/gia hạn deadline `human_pause_until` thêm 30 phút. Human Pause độc lập phiên chat cố định 24h; chỉ nút bật lại AI trên CRM xóa pause sớm.
-
-### 3. Điều Phối Báo Giá 2 Cấp (`DCE Ops` $\rightarrow$ `CSĐT`) & Tự Động `+30% Margin`
-- **Tuyến có trong Bảng giá chuẩn (`standard_price_routes`)**: Tự động tính trọng lượng quy đổi thể tích, phụ phí và báo giá `+30% Margin` ngay lập tức ([`src/modules/pricing/engine.ts`](src/modules/pricing/engine.ts)).
-- **Tuyến ngoại lệ — Waterfall 2 cấp ([`src/chatbot/conversation/orchestrator.ts`](src/chatbot/conversation/orchestrator.ts))**:
-  1. Đẩy yêu cầu kèm Form 4 trường sang **Cấp 1: DCE Ops (`#ops` — `0934691766`)** trước (`WAITING_DCE`).
-  2. Chỉ khi DCE Ops từ chối (`"Không"`, `"Ko nhận"`, `"Hết xe"`...) hoặc chưa gắn `#ops`, hệ thống mới tự động chuyển sang **Cấp 2: CSĐT (`#supplier` — mặc định `Dichung Express - 0906106066`)** (`WAITING_CSDT`).
-- **Tự động cộng `+30% Margin` cho cả 2 cấp**: Khi DCE Ops hoặc CSĐT nhắn giá gốc (hỗ trợ viết tắt như `"1tr2"`, `"850k"`), AI tự nhân `+30%` (`1.200.000` $\rightarrow$ `1.560.000 VNĐ`) trước khi soạn câu báo giá CSKH gửi khách.
-- **Khớp đa đơn Zalo (`order_dispatch_threads`)**: Lưu `zaloMsgId` mỗi tin gửi đối tác để hỗ trợ **Zalo Quote-Reply**, khớp theo `#4_số` cuối, tự khớp khi có 1 đơn chờ, và hỏi lại nhanh khi có $\ge 2$ đơn chưa rõ mã.
-
-### 4. Luồng Chốt Đơn 4 Bước, Thanh Toán VietQR Song Song & Điều Phối Tài Xế
-- Sau khi khách đồng ý báo giá (`ACCEPT`), hệ thống tự động dẫn dắt 4 bước: **SĐT người nhận** $\rightarrow$ **SĐT người gửi** $\rightarrow$ **Bên thanh toán** $\rightarrow$ **Thời điểm thanh toán**.
-- Nếu khách chọn **"Thanh toán lúc gửi hàng"**, bot gửi link **VietQR động (`/pay/:trackingCode`, vẫn hỗ trợ COD)** cho khách **song song** với việc nhắn đối tác chốt đơn và xin **SĐT Tài xế** $\rightarrow$ gửi SĐT tài xế cho khách & hoàn tất (`COMPLETED`).
-- Cho phép thương lượng giảm **10%** (1 lần duy nhất, không thấp hơn sàn `baseCost * 1.1`) hoặc chuyển tiếp câu hỏi thắc mắc (`ASK_INFO`) hai chiều giữa Khách $\leftrightarrow$ Đối tác.
-
-### 5. Giao Diện Quản Trị, Simulator 3 Kênh & Bảo Mật `ADMIN_PASSCODE`
-- **Giao diện chính (`/`)**: Chat AI Web, Phiếu vận đơn trực quan (`WaybillCard`), **CRM Khách Zalo** (lọc hội thoại theo từng phiên 24h), **Điều phối Live 3 Kênh** (`DispatchMonitorModal`), cấu hình **Zalo OA** & lịch sử đơn.
-- **Simulator 3 Kênh (`/playground.html`)**: Mô phỏng trực tiếp chu trình 15 trạng thái giữa Khách hàng $\leftrightarrow$ AI CSKH $\leftrightarrow$ DCE $\leftrightarrow$ CSĐT kèm sơ đồ State Machine (Mermaid), dịch thuật và nhập giọng nói (`gemini-3.5-transcribe` / `gemini-2.5-flash-lite`).
-- **Bảo vệ API quản trị nhẹ (`ADMIN_PASSCODE`)**: Khi đặt biến `ADMIN_PASSCODE` trong `.env`, [`src/shared/access-guard.ts`](src/shared/access-guard.ts) tự yêu cầu đăng nhập ([`AdminAuthModal.tsx`](src/frontend/components/AdminAuthModal.tsx)) cho các endpoint nhạy cảm (`/api/crm/*`, `/api/dispatch/*`, `/api/orders`, `/api/config/*`, `/api/ops/*`, `/api/pricing/routes*`, `/api/zalo/oauth/*`, `/api/db/*`); khi để trống `ADMIN_PASSCODE` sẽ mở để thuận tiện UAT.
-
----
-
-## 🏗️ Kiến Trúc Hệ Thống
+## Runtime design
 
 ```text
-┌────────────────────────────────────────────────────────────────────────────────┐
-│                      KÊNH GIAO TIẾP & GIAO DIỆN WEB UI                        │
-│  • Web App (/): Chat đa dịch vụ, Waybill, CRM 24h, Điều phối Live, Zalo Modal  │
-│  • Simulator (/playground.html): Giả lập 3 cột Khách <-> DCE <-> CSĐT          │
-│  • Zalo OA OpenAPI v4: Khách (thẳng Express), DCE Ops (#ops), CSĐT (#supplier) │
-│  • Asterisk VoIP: IVR chào & đẩy CallerID sang /api/asterisk/incoming-call     │
-└───────────────────────────────────────┬────────────────────────────────────────┘
-                                        ▼
-┌────────────────────────────────────────────────────────────────────────────────┐
-│                  EXPRESS BACKEND & MULTI-AGENT ORCHESTRATOR                    │
-│  • server.ts (PORT 2700, HOST 0.0.0.0, AccessGuard, Vite / dist/ Static)       │
-│  • src/orchestrator/ (15-State Machine, Coordinator, Thread Quote-Reply)       │
-│  • src/chatbot/agents/ (intakeAgent, dispatchAgent, closingAgent, mediaAgent)  │
-│  • src/modules/ (zalo, customer, conversation, handover, booking, pricing...)  │
-└───────────────────────────────────────┬────────────────────────────────────────┘
-                                        ▼
-┌────────────────────────────────────────────────────────────────────────────────┐
-│                 POSTGRESQL DATABASE (Docker: shipbot-db)                       │
-│  • shipping_orders (+workflow_state, assigned_partner, chat_session_id, ...)   │
-│  • order_dispatch_threads   • standard_price_routes   • bot_settings           │
-│  • crm_customers (+session_started_at, human_takeover)  • crm_messages         │
-│  • zalo_auth                • zalo_sessions           • asterisk_call_logs     │
-└────────────────────────────────────────────────────────────────────────────────┘
+Web experiment ─┐
+                ├─ Express Basic → shared OrderDraft → validation → pricing
+Zalo webhook ───┘                                  ├─ Web response
+                                                    └─ Zalo sender + outbound guard
+Express Form ────────────────┘
 ```
 
----
+- `src/chatbot/express-basic/` owns intent classification, extraction, draft updates, quote history, and response generation.
+- A Web experiment is keyed by its experiment ID. A Zalo session is keyed by a private internal session ID and authenticated OA/customer/conversation identity. The public playground APIs can only read or reset Web sessions.
+- The linked Form token resolves to the same session draft. Form `GET` only reads; `PATCH` saves explicit changes. A quote created from a Form is sent to Zalo only for its Zalo-owned session and only through the common sender guard.
+- Express Basic sessions, draft, quote history, and Form tokens are held in process memory. A container restart loses them. CRM and Human Pause data remain governed by the existing database persistence.
+- Zalo customer messages are recorded in CRM. A bot reply is added to CRM/history only after the sender reports successful delivery.
 
-## 📁 Cấu Trúc Thư Mục Dự Án
+## Human Handover and sending controls
 
-```text
-DCE_shipbot/
-├── README.md                          # Tài liệu tổng quan dự án
-├── PROJECT_OVERVIEW.md                # Bối cảnh nghiệp vụ, kiến trúc & schema DB
-├── INSTRUCTIONS.md                    # Quy chuẩn kỹ thuật cho AI Agent & Lập trình viên
-├── RAG_PRICING_ENGINE.md              # Công thức quy đổi, bảng giá chuẩn & +30% Margin
-├── ROADMAP_AUTOMATION.md              # Sơ đồ End-to-End 15 trạng thái & lộ trình phát triển
-├── ASTERISK_INTEGRATION.md            # Cấu hình Dialplan Asterisk VoIP -> Zalo OA/ZNS
-├── DELIVERY_GUIDE_AND_TRACKER.md      # Hướng dẫn cho Biz Owner & Master Progress Tracker
-├── DELIVERY_TRACKER_GSHEET.csv        # Bảng dữ liệu tracker đồng bộ với Google Sheets
-├── Dockerfile & docker-compose.yml    # Đóng gói & vận hành Docker trên VPS
-├── .github/workflows/deploy.yml       # CI/CD: lint -> Docker build/push -> VPS deploy
-├── server.ts                          # Khởi tạo Express, đăng ký router và service
-├── index.html | playground.html | dichung.html
-├── tests/                             # Bộ test offline; xem REFACTOR_REPORT.md về kết quả xác minh
-│   ├── chatbot.test.ts
-│   ├── orchestrator.test.ts           # Test Zalo Express default, 24h handover, +30%, waterfall, đa đơn
-│   ├── ai-routing-rules.test.ts
-│   ├── ai-trace-copy.test.ts
-│   └── service-router.test.ts
-└── src/
-    ├── config/                        # env.ts, runtime.ts, chatbot-ai.ts, paths.ts
-    ├── shared/                        # access-guard.ts, system-routes.ts, service-menu.ts, types.ts, data/vnAdministrative.ts
-    ├── database/                      # connection.ts, bootstrap.ts, routes.ts, migrations/001_express.sql
-    ├── chatbot/
-    │   ├── agents/                    # dispatchAgent.ts, intakeAgent.ts, closingAgent.ts, mediaAgent.ts, gemini-structured.ts
-    │   ├── extraction/ & validation/  # express.ts, field-check.ts, field-schema.ts, reply.ts
-    │   ├── rules/ & services/         # router.ts, express.ts, ride.ts, rent.ts, truck.ts, tour.ts
-    │   ├── playground/                # routes.ts, service.ts, types.ts
-    │   ├── conversation/              # controller, web-routes, session, handover, closing, follow-up, orchestrator
-    │   ├── express-agent/             # Gemini Agent
-    │   └── cargo-transport/ & passenger-transport/ & common/
-    ├── orchestrator/                  # stateMachine.ts, routes.ts
-    ├── modules/                       # asterisk, booking, customer, payment, portal, pricing, supplier
-    │   └── zalo/                      # webhook.ts, messaging/, token-manager, routes
-    └── frontend/                      # App.tsx, components/ (DispatchMonitorModal, AdminAuthModal, CrmModal...), playground/, utils/
-```
+When a verified Ops/admin message takes over a customer conversation, Human Pause takes priority over `#test`, session limits, intent handling, Forms delivery, and outbound replies. It is published to memory before database persistence, invalidates in-flight AI generations, and lasts 30 minutes from the latest eligible customer/Ops activity. Customer messages during the pause are recorded but do not invoke Gemini or trigger automatic replies. The first customer message after expiry can resume the bot.
 
----
+`#test` grants the sender a temporary 30-minute test-send unlock when the global outbound switch is off. It does not bypass Human Pause. `#endtest` revokes the unlock. The global live-send switch remains off by default; do not enable it for general customers during initial VPS verification.
 
-## Refactor module hội thoại và Zalo OA
+## Web workspaces
 
-Xem [REFACTOR_REPORT.md](REFACTOR_REPORT.md) để biết ranh giới module, toàn bộ điểm gửi OA và các kiểm thử.
+The UI contains two chat areas:
 
-## ⚙️ Biến Môi Trường (`.env`)
+1. **Chat chính · Zalo thật** — CRM view of real Zalo conversations; replies use the guarded Zalo sender.
+2. **Chat chính thử nghiệm · Express Basic** — isolated Web experiment; calls only `/api/express-basic/playground` and never sends Zalo messages.
 
-Tham khảo [`.env.example`](.env.example):
+The removed service sandboxes and legacy chat endpoints are not fallback paths. Unknown `/api/*` routes return 404. The dispatch monitor and operational booking, pricing, supplier, payment, CRM, and Zalo administration APIs remain independent operational modules.
 
-```ini
-# --- SERVER & RUNTIME ---
-PORT=2700
-HOST=0.0.0.0
-NODE_ENV=production
-APP_URL="https://ai.dichung.vn"
-ADMIN_PASSCODE=""
+## Main endpoints
 
-# --- GEMINI AI ---
-GEMINI_API_KEY="your_gemini_api_key_here"
+| Method | Endpoint | Purpose |
+|---|---|---|
+| `POST` | `/api/zalo/webhook` | Receive and verify Zalo events |
+| `POST` | `/api/express-basic/playground` | Run one Web experiment turn |
+| `GET` | `/api/express-basic/session/:experimentId` | Read that Web experiment's draft/context |
+| `POST` | `/api/express-basic/session/reset` | Reset a Web experiment only |
+| `GET` | `/form/express` | Render the Express Form |
+| `GET` | `/api/forms/express/session/:token` | Read the linked session draft |
+| `PATCH` | `/api/forms/express/session/:token` | Save explicit Form edits and validate/reprice |
+| `GET` | `/api/health` | Health check |
 
-# --- POSTGRESQL (Docker Compose) ---
-POSTGRES_USER=shipbot
-POSTGRES_PASSWORD=shipbot_secret
-POSTGRES_DB=shipbot_db
-POSTGRES_PORT=2732
-DATABASE_URL="postgresql://shipbot:shipbot_secret@postgres:2732/shipbot_db"
+Legacy `/api/chat`, passenger/cargo sandbox, and multi-party playground routes are not registered. There is no fallback to the legacy chatbot if Express Basic fails.
 
-# --- ZALO OFFICIAL ACCOUNT (OpenAPI v4) ---
-ZALO_APP_ID="4541345519906352744"
-ZALO_APP_SECRET="your_zalo_app_secret_here"
-ZALO_OA_ACCESS_TOKEN=""
-ZALO_REFRESH_TOKEN=""
-```
+## Environment configuration
 
----
+Copy `.env.example` to `.env` and set values for the Test Bot deployment. Never commit `.env` or paste keys into logs/issues.
 
-## 🚀 Cài Đặt, Kiểm Thử & Deploy
+Required or relevant settings:
+
+- `PORT=2700`, `HOST=0.0.0.0`, `NODE_ENV=production`.
+- `APP_URL`: public HTTPS base URL for Test Bot Forms/OAuth. Do not use the production domain or a temporary tunnel as a permanent deployment URL.
+- `ADMIN_PASSCODE`: set a strong value before exposing the admin UI/API.
+- `GEMINI_API_KEY`: Gemini API credential.
+- `DATABASE_URL` or the Compose PostgreSQL variables when database-backed CRM/Human Pause persistence is needed.
+- `ZALO_APP_ID`, `ZALO_APP_SECRET`, `ZALO_OA_ACCESS_TOKEN`, `ZALO_REFRESH_TOKEN`: Test Bot's own Zalo credentials. Do not copy production credentials unless intentionally configuring the same OA and accepting the resulting webhook/send behavior.
+- Zalo live-send control: leave disabled until controlled verification; `#test` is the scoped test exception.
+
+Docker Compose publishes host port `2701` to container port `2700`; it does not change the application port. Test Bot's domain, DNS, TLS, reverse proxy, and webhook registration are deployment-side settings and are not modified by this code change.
+
+## Local development and checks
 
 ```bash
-# Cài đặt dependencies & chạy local dev (Express + Vite HMR ở port 2700)
-npm install
+npm ci
 cp .env.example .env
+# Set GEMINI_API_KEY and other required local values in .env
 npm run dev
-
-# Chạy toàn bộ unit & orchestrator tests (offline, không cần GEMINI_API_KEY/DATABASE_URL)
-npm test
-
-# Kiểm tra TypeScript strict & build production bundle
-npm run lint
-npm run build
-npm start
 ```
 
-- **CI/CD Deploy VPS**: Mỗi commit đẩy lên `main` sẽ kích hoạt [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) để kiểm tra `npm run lint`, build Docker image đẩy lên GHCR và tự động deploy lên VPS tại `https://ai.dichung.vn`.
+Open the app at `http://localhost:2700/`. The linked Form is at `http://localhost:2700/form/express`.
 
----
+```bash
+npm run lint
+npm test
+npm run build
+```
 
-## 📡 Danh Sách API & Portal Chính
+The standard automated suite must not send real Zalo messages or call live Gemini. Tests mock both boundaries. Use a separately controlled manual check for real Gemini/Zalo behavior.
 
-| Nhóm | Endpoint | Quyền | Chức năng |
-| :--- | :--- | :---: | :--- |
-| **System / Auth** | `GET /api/health`, `GET /api/auth/status`, `POST /api/auth/verify` | Public | Kiểm tra tình trạng server & xác thực `ADMIN_PASSCODE` |
-| **Chat & Webhook** | `POST /api/chat`, `POST /api/zalo/webhook`, `POST /api/asterisk/incoming-call`, `POST /api/payment/vietqr-webhook` | Public | Pipeline chat Web, Webhook Zalo OA, Asterisk VoIP & SePay/Casso |
-| **Portals 1-Click** | `GET /quote/:trackingCode`, `POST /api/orders/:trackingCode/quote`, `GET /pay/:trackingCode`, `POST /api/orders/:trackingCode/payment` | Public | Form nhập giá đối tác (+30%) & cổng thanh toán VietQR/COD |
-| **Simulator** | `POST /api/chatbot/*` (`/customer`, `/staff`, `/customer-quote-response`, `/extract-*`, `/translate`, `/transcribe`) | Public | Các endpoint phục vụ giao diện Simulator 3 kênh (`/playground.html`) |
-| **Dispatch Orchestrator** | `GET /api/dispatch/orders`, `POST /api/dispatch/orders/:trackingCode/action` | Protected | Theo dõi 15 trạng thái & kích hoạt xử lý đơn qua Orchestrator |
-| **CRM & Orders** | `/api/crm/*`, `GET/POST/DELETE /api/orders`, `POST /api/orders/notify-ops` | Protected | Danh bạ khách Zalo, lịch sử theo phiên 24h, bật/tắt AI & quản lý đơn |
-| **Config & DB** | `/api/config/*`, `/api/ops/*`, `/api/pricing/routes*`, `/api/zalo/oauth/*`, `/api/zalo/status`, `/api/db/*`, `/api/asterisk/calls` | Protected | Cấu hình động Ops/Supplier/VietQR/ZNS, OAuth PKCE & xem DB |
+## Deploying this Test Bot
 
-> *Ghi chú*: Các endpoint **Protected** chỉ yêu cầu header `x-admin-passcode` hoặc `Authorization: Bearer <ADMIN_PASSCODE>` khi biến môi trường `ADMIN_PASSCODE` khác rỗng.
+The GitHub Actions workflow currently watches `main` and deploys this **Test Bot** repository to `~/dichung-ai-stack/DCE_test_bot` on its configured VPS. A push to that branch can therefore deploy; this implementation has not pushed or deployed anything.
 
----
+Before a planned deployment, confirm that the GitHub Actions secrets, target directory, `.env`, Compose project name, port, `APP_URL`, and Zalo credentials all belong to Test Bot. Then observe the workflow result and check the app health/logs on the VPS. Do not point this deployment at the production `DCE_shipbot` directory.
 
-## 📚 Tài Liệu Hướng Dẫn Dành Cho Agent & Lập Trình Viên
+Example VPS checks (run only after you choose to deploy):
 
-- 📘 **[PROJECT_OVERVIEW.md](PROJECT_OVERVIEW.md)**: Bối cảnh nghiệp vụ, kiến trúc tách lớp, 15 trạng thái điều phối & schema PostgreSQL.
-- 🛠️ **[INSTRUCTIONS.md](INSTRUCTIONS.md)**: Hướng dẫn kỹ thuật, bản đồ mã nguồn & quy chuẩn phát triển bắt buộc cho AI Agent và Dev Team.
-- 💰 **[RAG_PRICING_ENGINE.md](RAG_PRICING_ENGINE.md)**: Bảng giá cước chuẩn, công thức quy đổi thể tích, giá gốc đối tác & biên lợi nhuận `+30% Margin`.
-- 🗺️ **[ROADMAP_AUTOMATION.md](ROADMAP_AUTOMATION.md)**: Sơ đồ luồng End-to-End 2 cấp (`DCE -> CSĐT`) & Lộ trình triển khai các pha tiếp theo.
-- 📞 **[ASTERISK_INTEGRATION.md](ASTERISK_INTEGRATION.md)**: Hướng dẫn cấu hình Dialplan Asterisk VoIP $\rightarrow$ Zalo OA (theo phiên 24h) & ZNS Template.
-- 📊 **[DELIVERY_GUIDE_AND_TRACKER.md](DELIVERY_GUIDE_AND_TRACKER.md)**: Bản tóm tắt vận hành cho Biz Owner & Master Tracker tiến độ (đồng bộ với Google Sheet).
+```bash
+cd ~/dichung-ai-stack/DCE_test_bot
+docker compose -p dce-test ps
+curl -fsS http://127.0.0.1:2701/api/health
+docker compose -p dce-test logs --since=10m app
+```
 
-## Human Handover
+For rollback, redeploy the previously known-good image tag or revert the Test Bot commit, then verify `/api/health` and the Test Bot logs. Do not alter production containers as part of a Test Bot rollback.
 
-- Pause AI theo từng khách trong **30 phút kể từ hoạt động gần nhất** của nhân viên hoặc khách; deadline `crm_customers.human_pause_until` tồn tại độc lập với phiên chat 24 giờ.
-- Chỉ `oa_send_*` có `sender.admin_id` hợp lệ mới được phân loại là nhân viên. Direct webhook kiểm tra `X-ZEvent-Signature`; webhook relay chỉ được tin sau khi Bearer secret hợp lệ. `oa_send_*` thiếu admin ID là API/Unknown và không kích hoạt pause.
-- Trong khi pause, tin khách vẫn lưu CRM nhưng không tăng bộ đếm AI, gọi Gemini/Qwen hoặc gửi phản hồi tự động. Gửi qua CRM và thông báo nghiệp vụ vẫn có policy riêng; `#test` không tự xóa pause.
-- Khi Production ở Relay Mode, Production chỉ chuyển tiếp nguyên payload; Test Bot xác thực relay và sở hữu trạng thái hội thoại. Không deploy/restart production tự động từ thay đổi mã nguồn này.
+## Known limitations
+
+- Express Basic session state is process-local and is not shared across multiple app instances.
+- A restart clears the active draft, quote history, and in-memory Form tokens; a previously opened Form will then expire.
+- If a Zalo send request times out after it has reached Zalo, delivery may be uncertain. The system avoids blind automatic retry to reduce duplicate messages.
+- The runtime cannot retract a Zalo message already accepted before an Ops takeover event arrives; generation and outbound guards prevent later work where possible.
