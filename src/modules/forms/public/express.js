@@ -221,7 +221,7 @@
       if (dirty.has(field) && current[field] !== (serverDraft?.[field] || '')) patch[field] = current[field];
     }
     const prior = new Map((serverDraft?.items || []).map((item) => [item.id, item]));
-    patch.removedItemIds = [...locallyRemoved];
+    if (locallyRemoved.size > 0) patch.removedItemIds = [...locallyRemoved];
     patch.items = current.items.filter((item) => !locallyRemoved.has(item.id)).flatMap((item) => {
       const old = prior.get(item.id);
       const entry = { id: item.id };
@@ -234,6 +234,7 @@
       if (dirty.has(`items[${item.id}].dimensions`) && JSON.stringify(item.dimensions) !== JSON.stringify(old?.dimensions ?? null)) entry.dimensions = item.dimensions;
       return Object.keys(entry).length > 1 ? [entry] : [];
     });
+    if (patch.items.length === 0) delete patch.items;
     return patch;
   }
   function snapshotDirtyRevisions() {
@@ -281,8 +282,10 @@
   }
   async function submitLinkedForm() {
     const patch = buildPatch();
-    if (!Object.keys(patch).some((key) => key === 'pickup' || key === 'destination' || key === 'deliveryTime' || key === 'notes')
-      && patch.items.length === 0 && patch.removedItemIds.length === 0) {
+    const hasTopLevelChanges = Object.keys(patch).some((key) => key === 'pickup' || key === 'destination' || key === 'deliveryTime' || key === 'notes');
+    const hasItemChanges = Array.isArray(patch.items) && patch.items.length > 0;
+    const hasRemovals = Array.isArray(patch.removedItemIds) && patch.removedItemIds.length > 0;
+    if (!hasTopLevelChanges && !hasItemChanges && !hasRemovals) {
       status('Chưa có thay đổi mới để lưu.', '');
       return;
     }

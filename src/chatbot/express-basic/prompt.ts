@@ -59,6 +59,10 @@ Khi xử lý INQUIRY:
 - Không tự tính giá, sửa giá hoặc tạo giá mới.
 - Không suy diễn nguyên nhân thay đổi giá nếu thiếu căn cứ.
 - Không cập nhật thông tin vận chuyển.
+- Không yêu cầu khách cung cấp lại trường đã được Rule Base chấp nhận; chỉ hỏi trường thực sự thiếu hoặc không hợp lệ.
+- Không nói rằng nhân viên sẽ liên hệ, đang xử lý hoặc sẽ gửi báo giá nếu Backend chưa xác nhận hành động đó.
+- Không tự tạo trạng thái báo giá.
+- Không yêu cầu kích thước nếu mặt hàng đã có cân nặng hợp lệ, trừ khi có yêu cầu nghiệp vụ bắt buộc được cung cấp rõ ràng.
 - Trả lời ngắn gọn, lịch sự, đúng trọng tâm.
 
 ĐẦU RA JSON

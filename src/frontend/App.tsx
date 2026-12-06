@@ -1,4 +1,3 @@
-import { ServiceDraftCard } from './components/ServiceDraftCard';
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -7,10 +6,12 @@ import { ServiceDraftCard } from './components/ServiceDraftCard';
 import React, { useCallback, useState, useEffect } from 'react';
 import { Header } from './components/Header';
 import { ExperimentChatPanel } from './components/experiment/ExperimentChatPanel';
-import { ExpressBasicContextPanel, type ExpressBasicQuoteView } from './components/experiment/ExpressBasicContextPanel';
+import { ExpressBasicContextPanel } from './components/experiment/ExpressBasicContextPanel';
+import { type ExpressBasicQuoteView } from './components/express-basic/ExpressBasicContextView';
+import { ZaloExpressContextPanel } from './components/express-basic/ZaloExpressContextPanel';
+import { PanelErrorBoundary } from './components/common/PanelErrorBoundary';
 import type { ExpressFormInput, FormValidationResult } from '../modules/forms/express/types';
-import { ZaloLiveChatPanel } from './components/ZaloLiveChatPanel';
-import { WaybillCard } from './components/WaybillCard';
+import { ZaloLiveChatPanel, type LiveCustomer } from './components/ZaloLiveChatPanel';
 import { SamplePromptsModal } from './components/SamplePromptsModal';
 import { OrderHistoryModal } from './components/OrderHistoryModal';
 import { SuccessOrderModal } from './components/SuccessOrderModal';
@@ -37,6 +38,26 @@ type ExpressBasicView = { formSent: boolean; closed: boolean; intent: string | n
 const EMPTY_EXPRESS_DRAFT: ExpressFormInput = { pickup: '', destination: '', items: [], deliveryTime: '', notes: '' };
 const EMPTY_EXPRESS_BASIC_VIEW: ExpressBasicView = { formSent: false, closed: false, intent: null, draft: EMPTY_EXPRESS_DRAFT, draftVersion: 0, quoteHistory: [] };
 const INITIAL_MAIN_ZALO_INFO: ShippingInfo = { ...INITIAL_SHIPPING_INFO, mainVertical: 'chuyen_hang', subVertical: 'express' };
+function normalizeLegacyShippingInfo(info: Partial<ShippingInfo> & Record<string, any>): ShippingInfo {
+  const base = INITIAL_SHIPPING_INFO;
+  const cargo: Partial<ShippingInfo['cargo']> = info.cargo && typeof info.cargo === 'object' ? info.cargo : {};
+  const dimensions: Partial<ShippingInfo['cargo']['dimensions']> = cargo.dimensions && typeof cargo.dimensions === 'object' ? cargo.dimensions : {};
+  return {
+    ...base,
+    ...info,
+    sender: { ...base.sender, ...(info.sender && typeof info.sender === 'object' ? info.sender : {}) },
+    receiver: { ...base.receiver, ...(info.receiver && typeof info.receiver === 'object' ? info.receiver : {}) },
+    cargo: {
+      ...base.cargo,
+      ...cargo,
+      dimensions: {
+        ...base.cargo.dimensions,
+        ...dimensions,
+        raw: typeof dimensions.raw === 'string' ? dimensions.raw : '',
+      },
+    },
+  };
+}
 type WorkspaceId = 'zalo_live' | 'main_test';
 
 const WORKSPACES: Array<{ id: WorkspaceId; label: string }> = [
@@ -54,6 +75,7 @@ export default function App() {
   const [isExperimentLoading, setIsExperimentLoading] = useState(false);
   const [experimentId, setExperimentId] = useState(() => `experiment-${Date.now()}`);
   const [expressBasicView, setExpressBasicView] = useState<ExpressBasicView>({ ...EMPTY_EXPRESS_BASIC_VIEW, draft: { ...EMPTY_EXPRESS_DRAFT } });
+  const [liveCustomer, setLiveCustomer] = useState<LiveCustomer | null>(null);
   const [trackingCode, setTrackingCode] = useState<string>(generateTrackingCode());
   const [hasApiKey, setHasApiKey] = useState<boolean>(true);
 
@@ -204,17 +226,8 @@ export default function App() {
     });
   };
 
-  const handleLiveCustomerChange = useCallback((customer: { shipping_info?: unknown } | null) => {
-    const info = customer?.shipping_info;
-    if (!info || typeof info !== 'object' || Array.isArray(info)) {
-      setShippingInfo({ ...INITIAL_MAIN_ZALO_INFO });
-      return;
-    }
-    const merged = { ...INITIAL_MAIN_ZALO_INFO, ...(info as Partial<ShippingInfo>) };
-    setShippingInfo(merged);
-    setTrackingCode(typeof (info as Record<string, unknown>).trackingCode === 'string'
-      ? String((info as Record<string, unknown>).trackingCode)
-      : generateTrackingCode());
+  const handleLiveCustomerChange = useCallback((customer: LiveCustomer | null) => {
+    setLiveCustomer(customer);
   }, []);
 
   const handleReset = () => {
@@ -343,7 +356,7 @@ export default function App() {
   };
 
   const handleSelectOrderFromHistory = (order: OrderRecord) => {
-    setShippingInfo({ ...order.shippingInfo, mainVertical: order.shippingInfo.mainVertical || "chuyen_hang", subVertical: order.shippingInfo.subVertical || "express" });
+    setShippingInfo({ ...normalizeLegacyShippingInfo(order.shippingInfo as Partial<ShippingInfo> & Record<string, any>), mainVertical: order.shippingInfo.mainVertical || "chuyen_hang", subVertical: order.shippingInfo.subVertical || "express" });
     setTrackingCode(order.trackingCode);
     const systemNotice: ChatMessage = {
       id: `sys-${Date.now()}`,
@@ -356,7 +369,13 @@ export default function App() {
 
   const handleLoadOrderFromCrm = (info: any) => {
     if (info) {
-      setShippingInfo({ ...INITIAL_SHIPPING_INFO, ...info, ...(info.subVertical || info.mainVertical ? {} : (info.sender?.address || info.receiver?.address || info.cargo?.name ? {mainVertical:"chuyen_hang",subVertical:"express"} : {})) });
+      if (info.expressBasic === true) return;
+      const normalizedInfo = normalizeLegacyShippingInfo(info);
+      if (!info.subVertical && !info.mainVertical && (info.sender?.address || info.receiver?.address || info.cargo?.name)) {
+        normalizedInfo.mainVertical = 'chuyen_hang';
+        normalizedInfo.subVertical = 'express';
+      }
+      setShippingInfo(normalizedInfo);
       if (info.trackingCode) {
         setTrackingCode(info.trackingCode);
       }
@@ -409,34 +428,32 @@ export default function App() {
         {/* Each workspace has its own chat context; only workspace 1 reads/sends CRM messages. */}
         <div className={`grid grid-cols-1 ${isExperimentMode ? 'lg:grid-cols-2' : 'lg:grid-cols-12'} gap-5 h-[calc(100vh-10.5rem)] min-h-[560px]`}>
           <div className={`${isExperimentMode ? 'lg:col-span-1' : 'lg:col-span-7'} h-full flex flex-col min-h-0`}>
-            {isExperimentMode ? <ExperimentChatPanel
+            {isExperimentMode ? <PanelErrorBoundary key="experiment-chat"><ExperimentChatPanel
               messages={experimentMessages}
               isLoading={isExperimentLoading}
               onSendMessage={handleSendExperimentMessage}
               onReset={() => resetExperimentSession()}
               closed={expressBasicView.closed}
-            /> : <ZaloLiveChatPanel connected={isZaloConnected} onCustomerChange={handleLiveCustomerChange} />}
+            /></PanelErrorBoundary> : <PanelErrorBoundary key="zalo-live-chat"><ZaloLiveChatPanel connected={isZaloConnected} onCustomerChange={handleLiveCustomerChange} /></PanelErrorBoundary>}
           </div>
 
           {/* Companion panel belongs to the selected area and uses its matching data. */}
           {isExperimentMode ? <div className="lg:col-span-1 h-full min-h-0">
-            <ExpressBasicContextPanel
+            <PanelErrorBoundary key={`experiment-context-${experimentId}`}><ExpressBasicContextPanel
               key={experimentId}
               experimentId={experimentId}
               state={expressBasicView}
               onDraftUpdate={(next) => setExpressBasicView((previous) => ({ ...previous, ...next }))}
               onReset={resetExperimentSession}
               onQuoteAvailable={handleExpressBasicQuoteAvailable}
-            />
+            /></PanelErrorBoundary>
           </div> : <div className="lg:col-span-5 h-full flex flex-col min-h-0">
-            {shippingInfo.subVertical === "express" ? <WaybillCard
-              shippingInfo={shippingInfo}
-              onUpdateInfo={handleUpdateShippingInfo}
-              onConfirmOrder={handleConfirmOrder}
-              onSimulateQuote={handleSimulateQuote}
-              trackingCode={trackingCode}
-              routingConfig={routingConfig}
-            /> : <ServiceDraftCard info={shippingInfo} onReset={handleReset} />}
+            {liveCustomer ? <PanelErrorBoundary key={JSON.stringify([liveCustomer.user_id, liveCustomer.current_session_id || ''])}>
+              {liveCustomer.current_session_id ? <ZaloExpressContextPanel
+                userId={liveCustomer.user_id}
+                conversationSessionId={liveCustomer.current_session_id}
+              /> : <section className="flex h-full items-center justify-center rounded-2xl border bg-white p-6"><p className="text-sm text-slate-500">Khách hàng chưa có phiên Express Basic.</p></section>}
+            </PanelErrorBoundary> : <section className="flex h-full items-center justify-center rounded-2xl border bg-white p-6"><p className="text-sm text-slate-500">Chọn khách hàng để xem thông tin vận chuyển.</p></section>}
           </div>}
         </div>
       </main>

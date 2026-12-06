@@ -9,6 +9,9 @@ import { logZaloEvent } from '../zalo/events';
 import { getLinkedZaloIds } from '../zalo/messaging/outbound-tracking';
 import { clearHumanPause, HUMAN_PAUSE_MS, setHumanPauseUntil } from '../../chatbot/conversation/handover/pause';
 import { invalidateConversationGeneration } from '../../chatbot/conversation/locks';
+import { getZaloSessionForCrm, isCurrentSession, withSessionLock } from '../../chatbot/express-basic/session';
+import { getDraft, getDraftVersion } from '../../chatbot/express-basic/draft';
+import { buildPublicQuoteHistory, getCurrentValidation } from '../../chatbot/express-basic/pricing/service';
 
 export const router = Router();
 
@@ -71,6 +74,32 @@ router.get('/api/crm/customers/:userId/messages', async (req: Request, res: Resp
   let list = inMemoryMessages.filter((m) => m.user_id === userId);
   if (sessionId) list = list.filter((m) => m.session_id === sessionId);
   return res.json(list);
+});
+
+router.get('/api/crm/customers/:userId/express-context', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const userId = req.params.userId.trim();
+  const conversationSessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId.trim() : '';
+  if (!userId || !conversationSessionId || userId.length > 100 || conversationSessionId.length > 200) {
+    return res.status(400).json({ error: 'INVALID_CONVERSATION_ID' });
+  }
+  const session = getZaloSessionForCrm(userId, conversationSessionId);
+  if (!session) return res.status(404).json({ error: 'SESSION_NOT_FOUND' });
+  return withSessionLock(session.sessionId, () => {
+    if (!isCurrentSession(session) || getZaloSessionForCrm(userId, conversationSessionId) !== session) {
+      return res.status(404).json({ error: 'SESSION_NOT_FOUND' });
+    }
+    return res.json({
+      status: session.status,
+      version: getDraftVersion(session),
+      draft: getDraft(session),
+      formSent: session.formSent,
+      closed: session.status === 'CLOSED',
+      intent: session.lastIntent || null,
+      validation: getCurrentValidation(session),
+      quoteHistory: buildPublicQuoteHistory(session),
+    });
+  });
 });
 
 router.post('/api/crm/customers/:userId/quote-complete', async (req: Request, res: Response) => {

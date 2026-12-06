@@ -449,7 +449,10 @@ export const CrmModal: React.FC<CrmModalProps> = ({
                     </button>
 
                     {/* Action: Nạp đơn vào Waybill */}
-                    {selectedCustomer.shipping_info && (
+                    {selectedCustomer.shipping_info?.expressBasic === true && (
+                      <p className="max-w-xs text-[11px] text-violet-700">Đơn Express Basic được xem trong workspace Chat Zalo thật, không nạp vào phiếu vận đơn cũ.</p>
+                    )}
+                    {selectedCustomer.shipping_info && selectedCustomer.shipping_info.expressBasic !== true && (
                       <button
                         onClick={() => {
                           if (onLoadOrderToWaybill) {

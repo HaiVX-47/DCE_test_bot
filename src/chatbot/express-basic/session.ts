@@ -101,6 +101,20 @@ export function getExperimentSession(experimentId: string): ExpressBasicSession 
   return sessionId ? sessions.get(sessionId) : undefined;
 }
 
+/** Read an existing Zalo Express Basic session for the exact customer/chat pair.
+ * This deliberately never creates sessions and refuses ambiguous matches. */
+export function getZaloSessionForCrm(customerId: string, conversationSessionId: string): ExpressBasicSession | undefined {
+  pruneExpiredSessions();
+  if (!customerId.trim() || !conversationSessionId.trim()) return undefined;
+  const matches = [...sessions.values()].filter((session) => {
+    if (session.owner.channel !== 'ZALO' || session.owner.conversationSessionId !== conversationSessionId) return false;
+    const owner = session.owner;
+    const customerIds = [owner.customerId, owner.canonicalCustomerId, owner.recipientUserId, ...(owner.customerAliases || [])];
+    return customerIds.includes(customerId);
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 export function getOrCreateSession(experimentId: string): ExpressBasicSession {
   pruneExpiredSessions();
   const existingId = experimentSessions.get(experimentId);

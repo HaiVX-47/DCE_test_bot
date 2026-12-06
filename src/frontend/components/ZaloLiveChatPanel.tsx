@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { MessageCircle, RefreshCw, Search, Send, UserRound } from 'lucide-react';
 
-type LiveCustomer = {
+export type LiveCustomer = {
   user_id: string;
   name?: string;
   phone?: string;
@@ -94,7 +94,7 @@ export function ZaloLiveChatPanel({
 
   useEffect(() => {
     const snapshotKey = selectedCustomer
-      ? `${selectedCustomer.user_id}:${JSON.stringify(selectedCustomer.shipping_info || {})}`
+      ? JSON.stringify([selectedCustomer.user_id, selectedCustomer.current_session_id || '', selectedCustomer.shipping_info || {}])
       : '';
     if (customerSnapshotRef.current === snapshotKey) return;
     customerSnapshotRef.current = snapshotKey;
