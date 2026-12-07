@@ -31,6 +31,10 @@ function formatDimensions(dimensions: ExpressFormInput['items'][number]['dimensi
   return `${values.join(' × ')} cm`;
 }
 
+function validPackageQuantity(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 /** Formats only the validated snapshot stored with this exact quote version. */
 export function formatShippingSummary(draft: ExpressFormInput): string {
   const lines: string[] = ['Dạ, em đã ghi nhận thông tin vận chuyển của anh/chị:'];
@@ -41,16 +45,23 @@ export function formatShippingSummary(draft: ExpressFormInput): string {
 
   const items = Array.isArray(draft.items) ? draft.items : [];
   const itemLines = items.map((item) => {
-    const details = [formatWeight(item.weight, item.weightUnit), formatDimensions(item.dimensions)].filter(Boolean);
     const name = item.name?.trim();
-    if (!name && !details.length) return null;
-    return `• ${name || 'Hàng hóa'}${details.length ? `: ${details.join(', ')}` : ''}.`;
+    const weight = formatWeight(item.weight, item.weightUnit);
+    const dimensions = formatDimensions(item.dimensions);
+    if (!name && !weight && !dimensions) return null;
+    const quantity = validPackageQuantity(item.quantity) ? item.quantity : item.quantity === undefined ? 1 : null;
+    const details = [weight ? `${weight}/kiện` : null, dimensions ? `${dimensions}/kiện` : null].filter(Boolean);
+    const quantityLabel = quantity === null ? 'chưa rõ số kiện' : `${quantity} kiện`;
+    return `• ${name || 'Hàng hóa'}: ${quantityLabel}${details.length ? ` × ${details.join(', ')}` : ''}.`;
   }).filter((line): line is string => Boolean(line));
   if (itemLines.length) {
     lines.push(`📦 Hàng hóa:\n${itemLines.join('\n')}`);
-    const allHaveWeight = items.length > 0 && items.every((item) => typeof item.weight === 'number' && Number.isFinite(item.weight) && item.weight > 0);
+    const quantityOf = (item: ExpressFormInput['items'][number]) => item.quantity === undefined ? 1 : item.quantity;
+    const allHaveQuantity = items.length > 0 && items.every((item) => validPackageQuantity(quantityOf(item)));
+    if (allHaveQuantity) lines.push(`• Tổng số kiện: ${items.reduce((sum, item) => sum + quantityOf(item)!, 0)}.`);
+    const allHaveWeight = allHaveQuantity && items.every((item) => typeof item.weight === 'number' && Number.isFinite(item.weight) && item.weight > 0);
     if (allHaveWeight) {
-      const totalKg = items.reduce((total, item) => total + (weightKg(`${item.weight} ${item.weightUnit}`) || 0), 0);
+      const totalKg = items.reduce((total, item) => total + (weightKg(`${item.weight} ${item.weightUnit}`) || 0) * quantityOf(item)!, 0);
       if (totalKg > 0) lines.push(`• Tổng khối lượng: ${Number(totalKg.toFixed(3))} kg.`);
     }
   }

@@ -7,8 +7,9 @@ import { formsRouter } from '../src/modules/forms/routes';
 import { expressBasicRouter } from '../src/chatbot/express-basic/routes';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
 import { EXPRESS_FORM_PATH } from '../src/chatbot/express-basic/rules';
-import { clearExpressBasicSessionsForTests, ensureFormToken, getOrCreateSession, getSessionByFormToken } from '../src/chatbot/express-basic/session';
+import { clearExpressBasicSessionsForTests, ensureFormToken, getOrCreateSession, getOrCreateZaloSession, getSessionByFormToken } from '../src/chatbot/express-basic/session';
 import { updateDraft } from '../src/chatbot/express-basic/draft';
+import { clearTestSessionsForTests, getTestSessionById, startTestSession } from '../src/chatbot/conversation/test-session';
 import type { ExpressBasicAnalysis } from '../src/chatbot/express-basic/types';
 import type { ModelCall } from '../src/chatbot/services/gemini-client';
 
@@ -68,6 +69,47 @@ test('linked form loads and updates the one session draft; stale versions return
   clearExpressBasicSessionsForTests();
 });
 
+test('Test Sandbox Form updates append a redacted full trace event to their Test Session', async () => {
+  clearExpressBasicSessionsForTests();
+  clearTestSessionsForTests();
+  const previous = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
+  try {
+    const test = startTestSession({ oaId: 'oa-form-trace', customerId: 'form-trace-user', recipientUserId: 'form-trace-user', aliases: ['form-trace-user'] }).session;
+    const owner = {
+      channel: 'ZALO' as const,
+      mode: 'TEST' as const,
+      oaId: test.oaId,
+      customerId: test.customerId,
+      recipientUserId: test.recipientUserId,
+      conversationSessionId: test.id,
+      canonicalCustomerId: test.customerId,
+      customerAliases: test.aliases,
+      testExpiresAt: test.expiresAt,
+    };
+    const session = getOrCreateZaloSession(owner, test.aliases).session;
+    const token = ensureFormToken(session);
+    await withServer(async (base) => {
+      const response = await fetch(`${base}/api/forms/express/session/${token}`, formPatch(0, {
+        pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội',
+      }));
+      assert.equal(response.status, 200);
+      const body = await response.json();
+      assert.ok(body.aiTrace.steps.some((step: any) => step.node === 'address_resolution_result'));
+      assert.equal(test.traceEvents.length, 1);
+      assert.equal(test.traceEvents[0].source, 'FORM');
+      assert.ok((test.traceEvents[0].aiTrace as any).steps.some((step: any) => step.node === 'draft_update'));
+      assert.doesNotMatch(JSON.stringify(test.traceEvents), new RegExp(token, 'u'));
+      assert.equal(getTestSessionById(test.id), test);
+    });
+  } finally {
+    clearTestSessionsForTests();
+    clearExpressBasicSessionsForTests();
+    if (previous === undefined) delete process.env.ZALO_TEST_OPEN;
+    else process.env.ZALO_TEST_OPEN = previous;
+  }
+});
+
 test('chat updates the same draft with stable item identity and the form reads it on next poll', async () => {
   clearExpressBasicSessionsForTests();
   const session = getOrCreateSession('form-sync-chat');
@@ -78,7 +120,7 @@ test('chat updates the same draft with stable item identity and the form reads i
   };
   const result = await processExpressBasic(session, '2 kg sách', async (_system, input) => {
     if ((input as any).message) return { value: addChatItem, detail: {} };
-    if ((input as any).mode === 'EXTRACT') return { value: { status: 'DONE', fields: { pickup: null, destination: null, items: [{ operationId: 'add-book', operation: 'ADD', id: null, name: 'Sách', weight: 2, weightUnit: 'kg', dimensions: null }], deliveryTime: null, notes: null }, unresolvedFields: [] }, detail: {} };
+    if ((input as any).mode === 'EXTRACT') return { value: { status: 'DONE', fields: { pickup: null, destination: null, items: [{ operationId: 'add-book', operation: 'ADD', id: null, name: 'Sách', quantity: 1, weight: 2, weightUnit: 'kg', dimensions: null }], deliveryTime: null, notes: null }, unresolvedFields: [] }, detail: {} };
     return { value: { reply: 'Vui lòng bổ sung thông tin còn thiếu.' }, detail: {} };
   });
   assert.equal(result.draftVersion, 1);
@@ -116,7 +158,7 @@ test('invalid partial fields never erase valid draft data while valid sibling fi
   clearExpressBasicSessionsForTests();
   const session = getOrCreateSession('form-sync-invalid');
   session.draft.pickup = '293 phố Vọng, Hà Nội';
-  session.draft.items = [{ id: 'goods-1', name: 'Hồ sơ', weight: 2, weightUnit: 'kg', dimensions: null }];
+  session.draft.items = [{ id: 'goods-1', name: 'Hồ sơ', quantity: 1, weight: 2, weightUnit: 'kg', dimensions: null }];
   const result = updateDraft(session, {
     pickup: 'Hà Nội',
     destination: '123 Lạch Tray, Hải Phòng',

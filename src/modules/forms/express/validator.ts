@@ -56,6 +56,10 @@ export function normalizeFormWeight(value: unknown, unit: unknown): number | nul
   return kilograms === null ? null : Math.round(kilograms * 1_000_000) / 1_000_000;
 }
 
+export function validQuantity(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 export function validDimensions(input: unknown): input is ExpressFormDimensions {
   if (!isRecord(input)) return false;
   return ['length', 'width', 'height'].every((key) => {
@@ -215,6 +219,13 @@ function validateItem(
     accepted[`${prefix}.name`] = name;
   }
 
+  const quantity = itemValue.quantity;
+  if (!validQuantity(quantity)) {
+    addIssue(issues, `${prefix}.quantity`, quantity === null || quantity === undefined ? 'QUANTITY_REQUIRED' : 'INVALID_QUANTITY', 'Số lượng kiện phải là số nguyên lớn hơn 0.');
+  } else {
+    accepted[`${prefix}.quantity`] = quantity;
+  }
+
   const weightValue = itemValue.weight;
   const weightUnit = itemValue.weightUnit;
   const unitValid = typeof weightUnit === 'string' && WEIGHT_UNITS.has(weightUnit as WeightUnit);
@@ -256,6 +267,7 @@ function validateItem(
   }
 
   if (nameValid && normalizedWeight !== null) accepted[`${prefix}.weightKg`] = normalizedWeight;
+  if (nameValid && validQuantity(quantity) && normalizedWeight !== null) accepted[`${prefix}.totalWeightKg`] = normalizedWeight * quantity;
   if (nameValid && dimensions) accepted[`${prefix}.dimensions`] = dimensions;
 
   const hasAnyEvidence = normalizedWeight !== null || dimensions !== null;

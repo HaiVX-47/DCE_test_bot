@@ -1,5 +1,5 @@
 import type { ShippingInfo } from '../../../shared/types';
-import { normalizeFormWeight, validDimensions } from '../../../modules/forms/express/validator';
+import { normalizeFormWeight, validDimensions, validQuantity } from '../../../modules/forms/express/validator';
 import type { ExpressFormInput } from '../../../modules/forms/express/types';
 
 export type PricingAdapterResult =
@@ -16,7 +16,13 @@ const toKg = (weight: number | null, unit: string): number | null =>
 export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdapterResult {
   const items = draft.items;
   if (!items.length) return { ok: false, reason: 'NO_CARGO_ITEMS' };
-  const weighted = items.map((item) => toKg(item.weight, item.weightUnit));
+  if (items.some((item) => !validQuantity(item.quantity))) return { ok: false, reason: 'INVALID_ITEM_QUANTITY' };
+  const hasRepeatedDimensions = items.some((item) => item.quantity! > 1 && item.dimensions !== null);
+  if (hasRepeatedDimensions) return { ok: false, reason: 'LEGACY_ENGINE_CANNOT_REPRESENT_MULTIPLE_PACKAGE_DIMENSIONS' };
+  const weighted = items.map((item) => {
+    const unitWeight = toKg(item.weight, item.weightUnit);
+    return unitWeight === null ? null : unitWeight * item.quantity!;
+  });
   if (weighted.some((weight) => weight !== null && (!Number.isFinite(weight) || weight <= 0))) {
     return { ok: false, reason: 'INVALID_NORMALIZED_WEIGHT' };
   }
@@ -30,7 +36,7 @@ export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdap
 
   const normalizedItems = items.map((item, index) => ({
     name: item.name,
-    weight: item.weight === null ? '' : `${item.weight} ${item.weightUnit}`,
+    weight: weighted[index] === null ? '' : `${weighted[index]} kg`,
     weightKg: weighted[index] ?? 0,
   }));
   const onlyItem = items.length === 1 ? items[0] : null;

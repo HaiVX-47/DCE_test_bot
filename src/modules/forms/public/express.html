@@ -39,6 +39,7 @@
       <section class="form-section items-section" aria-labelledby="items-heading">
         <h2 id="items-heading"><span>3</span> Thông tin hàng hóa <b>*</b></h2>
         <p class="items-guidance">Vui lòng nhập tên hàng hóa và ít nhất một trong hai thông tin: cân nặng hoặc kích thước (dài × rộng × cao). Bạn có thể cung cấp cả hai để được báo giá phù hợp hơn.</p>
+        <p class="example">Các kiện giống nhau có thể nhập chung một nhóm. Nếu cân nặng hoặc kích thước khác nhau, hãy thêm nhóm hàng hóa mới.</p>
         <div id="items-list" class="items-list"></div>
         <template id="item-template">
           <article class="item-card" data-item-id="">
@@ -52,7 +53,12 @@
               <p class="field-feedback" data-subfeedback="name" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
             </div>
             <div class="item-field">
-              <label data-label="weight">Cân nặng</label>
+              <label data-label="quantity">Số lượng kiện</label>
+              <input data-field="quantity" type="number" min="1" step="1" inputmode="numeric" value="1" aria-label="Số lượng kiện">
+              <p class="field-feedback" data-subfeedback="quantity" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
+            </div>
+            <div class="item-field">
+              <label data-label="weight">Cân nặng mỗi kiện</label>
               <div class="weight-row">
                 <input data-field="weight" type="text" inputmode="decimal" autocomplete="off" placeholder="5" aria-label="Cân nặng">
                 <select data-field="weightUnit" aria-label="Đơn vị cân nặng">
@@ -68,7 +74,7 @@
               <p class="field-feedback" data-subfeedback="weight" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
             </div>
             <fieldset class="item-field dimensions-field">
-              <legend>Kích thước (cm)</legend>
+              <legend>Kích thước mỗi kiện (cm)</legend>
               <div class="dimensions-row">
                 <label><span>Dài</span><input data-dimension="length" type="number" min="0" step="any" inputmode="decimal" placeholder="Dài"></label>
                 <span class="times" aria-hidden="true">×</span>

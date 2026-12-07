@@ -9,6 +9,7 @@ export interface ExpressFormDimensions {
 export interface ExpressFormItem {
   id: string;
   name: string;
+  quantity: number | null;
   weight: number | null;
   weightUnit: WeightUnit;
   dimensions: ExpressFormDimensions | null;

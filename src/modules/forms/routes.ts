@@ -15,6 +15,8 @@ import { getHumanPauseUntil } from '../../chatbot/conversation/handover/pause';
 import { getLinkedZaloIds } from '../zalo/messaging/outbound-tracking';
 import { findExistingConversationSession } from '../../chatbot/conversation/service';
 import { getTestSessionById, isCurrentTestSession } from '../../chatbot/conversation/test-session';
+import { recordTestTrace } from '../../chatbot/conversation/test-session';
+import { safeDetail } from '../../chatbot/chains/trace';
 
 export const formsRouter = Router();
 
@@ -159,6 +161,36 @@ formsRouter.patch('/api/forms/express/session/:token', express.json({ limit: '64
       ? await deliverFormQuoteLocked(session, quoteResult.quote.quoteVersion)
       : undefined;
     if (!isCurrentSession(session) || getSessionByFormToken(token) !== session) return res.status(410).json({ error: 'FORM_SESSION_EXPIRED' });
+    const formAiTrace = safeDetail({ source: 'rule', reason: 'EXPRESS_FORM_DATA_UPDATED', architecture: 'EXPRESS_BASIC', elapsedMs: 0, steps: [...addressTrace,
+      { node: 'draft_validation', status: result.rejectedFields.length ? 'info' : 'ok', reason: 'FORM_PATCH_VALIDATION', detail: { source: 'FORM', acceptedFields: result.acceptedFields, rejectedFields: result.rejectedFields.map((issue) => ({ field: issue.field, code: issue.code })) } },
+      { node: 'draft_update', status: result.changedFields.length ? 'ok' : 'info', reason: result.changedFields.length ? 'SESSION_DRAFT_UPDATED' : 'NO_DRAFT_CHANGE', detail: { source: 'FORM', versionBefore: result.versionBefore, versionAfter: result.versionAfter, changedFields: result.changedFields } },
+      ...quoteResult.traceSteps,
+      { node: 'form_data_updated', status: 'ok', reason: 'FORM_PATCH_PROCESSED', detail: { draftVersion: session.draftVersion } },
+      ...(delivery ? [{ node: 'express_form_quote_delivery', status: delivery.status === 'SENT' ? 'ok' : delivery.status === 'SUPPRESSED' ? 'skip' : 'info', reason: `FORM_QUOTE_${delivery.status}`, detail: { quoteVersion: delivery.quoteVersion, deliveryStatus: delivery.status } }] : []),
+    ] });
+    if (session.owner.channel === 'ZALO' && session.owner.mode === 'TEST') {
+      const test = getTestSessionById(session.owner.conversationSessionId);
+      if (test && test.oaId === session.owner.oaId && isCurrentTestSession(test) && isCurrentSession(session)) {
+        const deliveryStatus = delivery?.status === 'SENT' ? 'SENT'
+          : delivery?.status === 'SUPPRESSED' ? 'SUPPRESSED'
+            : delivery?.status === 'UNKNOWN' ? 'UNKNOWN' : 'NOT_APPLICABLE';
+        recordTestTrace(test, {
+          source: 'FORM',
+          ...(quoteResult.quote ? { botReply: quoteResult.quote.reply } : {}),
+          deliveryStatus,
+          aiTrace: formAiTrace,
+          detail: {
+            versionBefore: result.versionBefore,
+            versionAfter: result.versionAfter,
+            acceptedFields: result.acceptedFields,
+            rejectedFields: result.rejectedFields,
+            validation: quoteResult.validation,
+            quoteVersion: quoteResult.quote?.quoteVersion ?? null,
+            deliveryStatus: delivery?.status ?? null,
+          },
+        });
+      }
+    }
     return res.json({
       status: session.status,
       version: getDraftVersion(session),
@@ -169,12 +201,7 @@ formsRouter.patch('/api/forms/express/session/:token', express.json({ limit: '64
       ...(quoteResult.quote ? { quoteVersion: quoteResult.quote.quoteVersion, quote: toPublicQuote(quoteResult.quote) } : {}),
       ...(delivery ? { quoteDelivery: delivery.status } : {}),
       quoteHistory: buildPublicQuoteHistory(session),
-      aiTrace: { source: 'rule', reason: 'EXPRESS_FORM_DATA_UPDATED', architecture: 'EXPRESS_BASIC', elapsedMs: 0, steps: [...addressTrace,
-        { node: 'draft_validation', status: result.rejectedFields.length ? 'info' : 'ok', reason: 'FORM_PATCH_VALIDATION', detail: { source: 'FORM', acceptedFields: result.acceptedFields, rejectedFields: result.rejectedFields.map((issue) => ({ field: issue.field, code: issue.code })) } },
-        { node: 'draft_update', status: result.changedFields.length ? 'ok' : 'info', reason: result.changedFields.length ? 'SESSION_DRAFT_UPDATED' : 'NO_DRAFT_CHANGE', detail: { source: 'FORM', versionBefore: result.versionBefore, versionAfter: result.versionAfter, changedFields: result.changedFields } },
-        ...quoteResult.traceSteps,
-        { node: 'form_data_updated', status: 'ok', reason: 'FORM_PATCH_PROCESSED', detail: { draftVersion: session.draftVersion } },
-      ] },
+      aiTrace: formAiTrace,
     });
   });
 });

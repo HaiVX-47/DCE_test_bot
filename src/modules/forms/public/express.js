@@ -80,7 +80,7 @@
     if (rawPart === 'removed' || rawPart === 'created' || rawPart === 'id') return null;
     const part = rawPart === 'weightUnit' || rawPart === 'weightKg' || rawPart === 'weight'
       ? 'weight' : rawPart.startsWith('dimensions') ? 'dimensions' : rawPart.split('.')[0];
-    if (!['name', 'weight', 'dimensions'].includes(part)) return 'items';
+    if (!['name', 'quantity', 'weight', 'dimensions'].includes(part)) return 'items';
     return `items[${itemId}].${part}`;
   }
   function validationAcceptedKeys(validation, itemIds = []) {
@@ -119,6 +119,7 @@
     for (const field of topFields) if (Object.hasOwn(patch, field)) fields.add(field);
     for (const item of patch.items || []) {
       if (Object.hasOwn(item, 'name')) fields.add(`items[${item.id}].name`);
+      if (Object.hasOwn(item, 'quantity')) fields.add(`items[${item.id}].quantity`);
       if (Object.hasOwn(item, 'weight') || Object.hasOwn(item, 'weightUnit')) fields.add(`items[${item.id}].weight`);
       if (Object.hasOwn(item, 'dimensions')) fields.add(`items[${item.id}].dimensions`);
     }
@@ -256,9 +257,12 @@
         };
       }
       const parsedWeight = parseDecimal(weightRaw);
+      const quantityRaw = card.querySelector('[data-field="quantity"]').value.trim();
+      const parsedQuantity = /^\d+$/u.test(quantityRaw) ? Number(quantityRaw) : quantityRaw;
       return {
         id: card.dataset.itemId,
         name: card.querySelector('[data-field="name"]').value.trim(),
+        quantity: parsedQuantity,
         weight: Number.isNaN(parsedWeight) ? weightRaw : parsedWeight,
         weightUnit: card.querySelector('[data-field="weightUnit"]').value,
         dimensions,
@@ -307,6 +311,7 @@
     if (data.notes) fields.add('notes');
     for (const item of data.items || []) {
       fields.add(`items[${item.id}].name`);
+      fields.add(`items[${item.id}].quantity`);
       fields.add(`items[${item.id}].weight`);
       fields.add(`items[${item.id}].dimensions`);
     }
@@ -314,6 +319,7 @@
   }
   function writeItem(card, item) {
     if (!dirty.has(`items[${item.id}].name`)) card.querySelector('[data-field="name"]').value = item.name || '';
+    if (!dirty.has(`items[${item.id}].quantity`)) card.querySelector('[data-field="quantity"]').value = item.quantity === undefined ? 1 : item.quantity ?? '';
     if (!dirty.has(`items[${item.id}].weight`)) {
       card.querySelector('[data-field="weight"]').value = item.weight ?? '';
       card.querySelector('[data-field="weightUnit"]').value = item.weightUnit || 'kg';
@@ -361,8 +367,9 @@
     patch.items = current.items.filter((item) => !locallyRemoved.has(item.id)).flatMap((item) => {
       const old = prior.get(item.id);
       const entry = { id: item.id };
-      if (dirty.has(`items[${item.id}].created`)) entry.name = item.name;
+      if (dirty.has(`items[${item.id}].created`)) { entry.name = item.name; entry.quantity = item.quantity; }
       if (dirty.has(`items[${item.id}].name`) && item.name !== (old?.name || '')) entry.name = item.name;
+      if (dirty.has(`items[${item.id}].quantity`) && item.quantity !== (old?.quantity === undefined ? 1 : old.quantity)) entry.quantity = item.quantity;
       if (dirty.has(`items[${item.id}].weight`) && (item.weight !== old?.weight || item.weightUnit !== old?.weightUnit)) {
         entry.weight = item.weight;
         entry.weightUnit = item.weightUnit;

@@ -15,12 +15,12 @@ import { formsRouter } from '../src/modules/forms/routes';
 import { deliverFormQuoteLocked } from '../src/chatbot/express-basic/delivery';
 import { zaloUserSessions } from '../src/chatbot/conversation/state';
 
-const fullDraft = (weights: Array<{ weight: number | null; weightUnit: 'kg' | 'g'; dimensions?: { length: number; width: number; height: number } | null }>) => ({
+const fullDraft = (weights: Array<{ weight: number | null; weightUnit: 'kg' | 'g'; quantity?: number; dimensions?: { length: number; width: number; height: number } | null }>) => ({
   pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội',
   destination: '123 đường Lạch Tray, Phường Lạch Tray, Quận Ngô Quyền, Hải Phòng',
   deliveryTime: 'Chiều mai khoảng 14h',
   notes: '',
-  items: weights.map((item, index) => ({ id: `cargo-${index + 1}`, name: index ? 'Thùng sách' : 'Hồ sơ', weight: item.weight, weightUnit: item.weightUnit, dimensions: item.dimensions ?? null })),
+  items: weights.map((item, index) => ({ id: `cargo-${index + 1}`, name: index ? 'Thùng sách' : 'Hồ sơ', quantity: item.quantity ?? 1, weight: item.weight, weightUnit: item.weightUnit, dimensions: item.dimensions ?? null })),
 });
 
 function readySession(id: string): ExpressBasicSession {
@@ -85,7 +85,7 @@ test('a valid data edit generates the next quote version', () => {
 test('ADD of another cargo item preserves the existing item and automatically reprices the complete draft', async () => {
   clearExpressBasicSessionsForTests();
   const session = readySession('quote-add-item');
-  session.draft.items = [{ id: 'fruit-5kg', name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null }];
+  session.draft.items = [{ id: 'fruit-5kg', name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }];
   session.draftVersion += 1;
   const first = maybeGenerateQuote(session, { source: 'CHAT' });
   assert.equal(first.quote?.quoteVersion, 1);
@@ -99,7 +99,7 @@ test('ADD of another cargo item preserves the existing item and automatically re
         status: 'DONE',
         fields: {
           pickup: null, destination: null,
-          items: [{ operationId: 'add-clothes', operation: 'ADD', id: null, name: 'Quần áo', weight: 10, weightUnit: 'kg', dimensions: null }],
+          items: [{ operationId: 'add-clothes', operation: 'ADD', id: null, name: 'Quần áo', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }],
           deliveryTime: null, notes: null,
         },
         unresolvedFields: [],
@@ -118,6 +118,33 @@ test('ADD of another cargo item preserves the existing item and automatically re
   assert.equal(response.quote?.status, 'SUCCESS');
   assert.ok(response.aiTrace?.steps.some((step) => step.node === 'pricing_calculation' && step.reason === 'PRICING_ENGINE_SUCCESS'));
   assert.ok(response.aiTrace?.steps.some((step) => step.node === 'quote_history_update' && (step.detail as any).quoteVersion === 2));
+  clearExpressBasicSessionsForTests();
+});
+
+test('quantity-only draft change increments version and passes group total weight to pricing exactly once', () => {
+  clearExpressBasicSessionsForTests();
+  const session = readySession('quantity-pricing-adapter');
+  updateDraft(session, {
+    pickup: session.draft.pickup,
+    destination: session.draft.destination,
+    deliveryTime: session.draft.deliveryTime,
+    items: [{ id: 'cargo-1', name: 'Ô mai', quantity: 7, weight: 11, weightUnit: 'kg', dimensions: null }],
+  }, 'FORM');
+  const beforeVersion = session.draftVersion;
+  const changed = updateDraft(session, { items: [{ id: 'cargo-1', quantity: 8 }] }, 'FORM');
+  assert.equal(changed.versionAfter, beforeVersion + 1);
+  assert.deepEqual(changed.changedFields, ['items[cargo-1].quantity']);
+  const adapted = adaptExpressDraftToPricing(session.draft);
+  assert.equal(adapted.ok, true);
+  if (adapted.ok) {
+    assert.equal(adapted.shippingInfo.cargo.weightKg, 88);
+    assert.equal(adapted.shippingInfo.cargo.items?.[0].weight, '88 kg');
+  }
+  const unchanged = updateDraft(session, { items: [{ id: 'cargo-1', quantity: 8 }] }, 'FORM');
+  assert.equal(unchanged.versionAfter, changed.versionAfter);
+  assert.deepEqual(unchanged.changedFields, []);
+  const dims = adaptExpressDraftToPricing({ ...session.draft, items: [{ ...session.draft.items[0], quantity: 2, dimensions: { length: 30, width: 20, height: 10 } }] });
+  assert.deepEqual(dims, { ok: false, reason: 'LEGACY_ENGINE_CANNOT_REPRESENT_MULTIPLE_PACKAGE_DIMENSIONS' });
   clearExpressBasicSessionsForTests();
 });
 
@@ -156,6 +183,7 @@ test('six-turn item operation regression batches mixed changes and answers total
           operation: operation.operation,
           id: operation.operation === 'ADD' ? null : target?.id ?? null,
           name: operation.name,
+          quantity: operation.operation === 'ADD' ? 1 : null,
           weight: operation.weight ?? null,
           weightUnit: operation.weightUnit ?? null,
           dimensions: null,
@@ -174,7 +202,7 @@ test('six-turn item operation regression batches mixed changes and answers total
       assert.equal(session.quoteHistory.length, beforeQuoteCount + 1, `turn ${index + 1} should create exactly one quote`);
       assert.equal(result.quoteVersion, index + 1);
       assert.equal(result.quote?.source, 'CHAT');
-      const total = session.draft.items.reduce((sum, item) => sum + (item.weight === null ? 0 : item.weightUnit === 'g' ? item.weight / 1000 : item.weight), 0);
+      const total = session.draft.items.reduce((sum, item) => sum + (item.weight === null ? 0 : item.weightUnit === 'g' ? item.weight / 1000 : item.weight) * (item.quantity ?? 0), 0);
       assert.equal(total, expectedWeights[index]);
     } else {
       assert.match(result.reply, /9 kg/u);
@@ -445,7 +473,7 @@ test('Phase 2 after complete chat extraction calls only intent and extraction, n
   const call: ModelCall = async (_system, input) => {
     calls++;
     if ((input as any).message) return { value: analysis('PROVIDE_INFO'), detail: {} };
-    if ((input as any).mode === 'EXTRACT') return { value: { status: 'DONE', fields: { pickup: fields.pickup, destination: fields.destination, items: fields.items.map((item, index) => ({ operationId: `add-${index}`, operation: 'ADD', id: null, name: item.name, weight: item.weight, weightUnit: item.weightUnit, dimensions: item.dimensions })), deliveryTime: fields.deliveryTime, notes: '' }, unresolvedFields: [] }, detail: {} };
+    if ((input as any).mode === 'EXTRACT') return { value: { status: 'DONE', fields: { pickup: fields.pickup, destination: fields.destination, items: fields.items.map((item, index) => ({ operationId: `add-${index}`, operation: 'ADD', id: null, name: item.name, quantity: 1, weight: item.weight, weightUnit: item.weightUnit, dimensions: item.dimensions })), deliveryTime: fields.deliveryTime, notes: '' }, unresolvedFields: [] }, detail: {} };
     throw new Error('Phase 2 must not call Gemini.');
   };
   const response = await processExpressBasic(session, 'Gửi 1kg hồ sơ từ Hà Nội đến Hải Phòng chiều mai', call);

@@ -12,7 +12,7 @@ export function expressDraftToCrmInfo(draft: ExpressFormInput): Record<string, u
     receiver: { address: draft.destination || '' },
     cargo: {
       name: draft.items.map((item) => item.name).filter(Boolean).join(', '),
-      items: draft.items.map((item) => ({ name: item.name, weight: item.weight, weightUnit: item.weightUnit, dimensions: item.dimensions })),
+      items: draft.items.map((item) => ({ name: item.name, quantity: item.quantity === undefined ? 1 : item.quantity, weight: item.weight, weightUnit: item.weightUnit, dimensions: item.dimensions })),
       specialNotes: draft.notes || '',
     },
     deliveryTime: draft.deliveryTime || '',

@@ -10,6 +10,7 @@ export interface ExtractedInfoItem {
   operation: ItemOperation;
   id: string | null;
   name: string | null;
+  quantity: number | null;
   weight: number | null;
   weightUnit: WeightUnit | null;
   dimensions: ExpressFormDimensions | null;

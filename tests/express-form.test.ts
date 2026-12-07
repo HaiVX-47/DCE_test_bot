@@ -6,6 +6,7 @@ import type { AddressInfo } from 'node:net';
 import { formsRouter } from '../src/modules/forms/routes';
 import {
   normalizeFormWeight,
+  validQuantity,
   validDimensions,
   validateExpressForm,
 } from '../src/modules/forms/express/validator';
@@ -13,7 +14,7 @@ import {
 const validBase = {
   pickup: 'Số 1 đường Đại Cồ Việt, Phường Bách Khoa, Quận Hai Bà Trưng, Hà Nội',
   destination: '123 đường Lạch Tray, Phường Lạch Tray, Quận Ngô Quyền, Hải Phòng',
-  items: [{ name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null }],
+  items: [{ name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }],
   deliveryTime: 'Chiều mai, khoảng 14h',
   notes: '',
 };
@@ -50,8 +51,8 @@ test('accepts multiple items independently and retains each weight and dimension
   const result = validateExpressForm({
     ...validBase,
     items: [
-      { name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: { length: 30, width: 20, height: 15 } },
-      { name: 'Quần áo', weight: 2000, weightUnit: 'g', dimensions: null },
+      { name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: { length: 30, width: 20, height: 15 } },
+      { name: 'Quần áo', quantity: 1, weight: 2000, weightUnit: 'g', dimensions: null },
     ],
   });
   assert.equal(result.status, 'VALID');
@@ -64,7 +65,7 @@ test('accepts item name plus weight or all three dimensions', () => {
   assert.equal(validateExpressForm(validBase).status, 'VALID');
   const dimensionsOnly = validateExpressForm({
     ...validBase,
-    items: [{ name: 'Hồ sơ', weight: null, weightUnit: 'kg', dimensions: { length: 25, width: 18, height: 2 } }],
+    items: [{ name: 'Hồ sơ', quantity: 1, weight: null, weightUnit: 'kg', dimensions: { length: 25, width: 18, height: 2 } }],
   });
   assert.equal(dimensionsOnly.status, 'VALID');
 });
@@ -75,11 +76,45 @@ test('normalizes supported weight units to kilograms, including decimals', () =>
   assert.equal(normalizeFormWeight(3, 'lạng'), 0.3);
 });
 
+test('validates package quantities and computes total group weight without overwriting per-package weight', () => {
+  assert.equal(validQuantity(1), true);
+  for (const value of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 'abc', null]) {
+    assert.equal(validQuantity(value), false);
+  }
+  const result = validateExpressForm({
+    ...validBase,
+    items: [
+      { name: 'Ô mai', quantity: 7, weight: 11, weightUnit: 'kg', dimensions: null },
+      { name: 'Ô mai', quantity: 1, weight: 3, weightUnit: 'kg', dimensions: null },
+    ],
+  });
+  assert.equal(result.status, 'VALID');
+  assert.equal(result.accepted['items[0].quantity'], 7);
+  assert.equal(result.accepted['items[0].weightKg'], 11);
+  assert.equal(result.accepted['items[0].totalWeightKg'], 77);
+  assert.equal(result.accepted['items[1].totalWeightKg'], 3);
+  assert.equal((result.accepted['items[0].totalWeightKg'] as number) + (result.accepted['items[1].totalWeightKg'] as number), 80);
+});
+
+test('normalizes grouped grams to total kg and rejects missing or non-integer quantity', () => {
+  const grouped = validateExpressForm({
+    ...validBase,
+    items: [{ name: 'Giấy', quantity: 8, weight: 500, weightUnit: 'g', dimensions: null }],
+  });
+  assert.equal(grouped.status, 'VALID');
+  assert.equal(grouped.accepted['items[0].weightKg'], 0.5);
+  assert.equal(grouped.accepted['items[0].totalWeightKg'], 4);
+  for (const quantity of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 'abc']) {
+    assert.ok(issueCodes({ ...validBase, items: [{ ...validBase.items[0], quantity }] }).includes('INVALID_QUANTITY'));
+  }
+  assert.ok(issueCodes({ ...validBase, items: [{ ...validBase.items[0], quantity: null }] }).includes('QUANTITY_REQUIRED'));
+});
+
 test('rejects zero, negative, non-number weights and unsupported units', () => {
   for (const weight of [0, -1, '5', Number.NaN, Number.POSITIVE_INFINITY]) {
     const result = validateExpressForm({
       ...validBase,
-      items: [{ name: 'Hoa quả', weight, weightUnit: 'kg', dimensions: null }],
+      items: [{ name: 'Hoa quả', quantity: 1, weight, weightUnit: 'kg', dimensions: null }],
     });
     assert.ok(result.rejected.some((issue) => issue.field === 'items[0].weight'));
   }
@@ -90,12 +125,12 @@ test('requests clarification for partial dimensions and permits null dimensions'
   assert.equal(validDimensions(null), false);
   const missing = validateExpressForm({
     ...validBase,
-    items: [{ name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: { length: 30, width: 20, height: null } }],
+    items: [{ name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: { length: 30, width: 20, height: null } }],
   });
   assert.ok(missing.rejected.some((issue) => issue.code === 'DIMENSIONS_INCOMPLETE'));
   const absent = validateExpressForm({
     ...validBase,
-    items: [{ name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null }],
+    items: [{ name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }],
   });
   assert.equal(absent.status, 'VALID');
 });
@@ -103,12 +138,12 @@ test('requests clarification for partial dimensions and permits null dimensions'
 test('rejects generic cargo name and requires item-level weight or dimensions', () => {
   const generic = validateExpressForm({
     ...validBase,
-    items: [{ name: 'hàng hóa', weight: 5, weightUnit: 'kg', dimensions: null }],
+    items: [{ name: 'hàng hóa', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }],
   });
   assert.ok(generic.rejected.some((issue) => issue.field === 'items[0].name'));
   const missing = validateExpressForm({
     ...validBase,
-    items: [{ name: 'Hồ sơ', weight: null, weightUnit: 'kg', dimensions: null }],
+    items: [{ name: 'Hồ sơ', quantity: 1, weight: null, weightUnit: 'kg', dimensions: null }],
   });
   assert.ok(missing.rejected.some((issue) => issue.code === 'CARGO_DETAILS_REQUIRED'));
 });
@@ -158,8 +193,8 @@ test('one invalid item does not discard valid sibling items', () => {
   const result = validateExpressForm({
     ...validBase,
     items: [
-      { name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null },
-      { name: 'Hồ sơ', weight: null, weightUnit: 'kg', dimensions: null },
+      { name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null },
+      { name: 'Hồ sơ', quantity: 1, weight: null, weightUnit: 'kg', dimensions: null },
     ],
   });
   assert.equal(result.status, 'NEED_CLARIFICATION');

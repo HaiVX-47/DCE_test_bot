@@ -60,6 +60,7 @@ router.get('/api/crm/test-sessions/:testSessionId', (req: Request, res: Response
     isPaused: test.isPaused,
     pauseReason: test.pauseReason,
     messages: test.messages,
+    traceEvents: test.traceEvents,
     express: expressSession ? {
       draft: expressSession.draft,
       validation: getTestValidation(expressSession),

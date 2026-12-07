@@ -18,7 +18,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> => value !==
 
 const WEIGHT_UNITS = new Set<WeightUnit>(['kg', 'g', 'lạng', 'yến', 'tạ', 'tấn']);
 const FIELD_KEYS = ['pickup', 'destination', 'items', 'deliveryTime', 'notes'] as const;
-const ITEM_KEYS = ['operationId', 'operation', 'id', 'name', 'weight', 'weightUnit', 'dimensions'];
+const ITEM_KEYS = ['operationId', 'operation', 'id', 'name', 'quantity', 'weight', 'weightUnit', 'dimensions'];
 
 /** Validate the complete Gemini JSON contract before any draft update. */
 export function validateInformationResult(value: unknown): InformationExtractionResult {
@@ -45,6 +45,7 @@ export function validateInformationResult(value: unknown): InformationExtraction
       if (!['ADD', 'UPDATE', 'REMOVE'].includes(String(item.operation))) throw new Error('INFO_EXTRACTION_INVALID_ITEM_OPERATION');
       if (item.id !== null && (typeof item.id !== 'string' || item.id.length > 100)) throw new Error('INFO_EXTRACTION_INVALID_ITEM_ID');
       if (item.name !== null && (typeof item.name !== 'string' || item.name.length > 200)) throw new Error('INFO_EXTRACTION_INVALID_ITEM_NAME');
+      if (item.quantity !== null && (typeof item.quantity !== 'number' || !Number.isFinite(item.quantity))) throw new Error('INFO_EXTRACTION_INVALID_ITEM_QUANTITY');
       if (item.weight !== null && (typeof item.weight !== 'number' || !Number.isFinite(item.weight))) throw new Error('INFO_EXTRACTION_INVALID_ITEM_WEIGHT');
       if (item.weightUnit !== null && (typeof item.weightUnit !== 'string' || !WEIGHT_UNITS.has(item.weightUnit as WeightUnit))) throw new Error('INFO_EXTRACTION_INVALID_ITEM_WEIGHT_UNIT');
       if (item.dimensions !== null) {
@@ -62,6 +63,7 @@ export function validateInformationResult(value: unknown): InformationExtraction
     const normalizedItem = { ...item, dimensions: noDimensions ? null : dimensions };
     const hasData = normalizedItem.operation === 'REMOVE'
       || normalizedItem.name !== null
+      || normalizedItem.quantity !== null
       || normalizedItem.weight !== null
       || normalizedItem.weightUnit !== null
       || normalizedItem.dimensions !== null;
@@ -95,6 +97,7 @@ function removeNullPatchValues(fields: ExtractedInfoFields): Record<string, unkn
       next.operation = item.operation;
       if (typeof item.id === 'string') next.id = item.id;
       if (item.name !== null) next.name = item.name;
+      if (item.quantity !== null) next.quantity = item.quantity;
       // Weight and unit form one value. Never apply a unit by itself or
       // combine a new weight with an invented/default unit.
       if (item.weight !== null) {
@@ -168,7 +171,7 @@ function toFeedback(issues: FormValidationIssue[], fields: ExtractedInfoFields, 
       condition: issue.message,
       ...(extractedItem || target.item ? { relatedContext: {
         ...(extractedItem ? { operationId: extractedItem.operationId, itemOperation: extractedItem.operation, itemId: typeof extractedItem.id === 'string' ? extractedItem.id : undefined, itemName: extractedItem.name || undefined } : {}),
-        ...(target.item ? { itemId: target.item.id, itemName: target.item.name, acceptedWeight: target.item.weight, acceptedWeightUnit: target.item.weightUnit, acceptedDimensions: target.item.dimensions } : {}),
+        ...(target.item ? { itemId: target.item.id, itemName: target.item.name, acceptedQuantity: target.item.quantity, acceptedWeight: target.item.weight, acceptedWeightUnit: target.item.weightUnit, acceptedDimensions: target.item.dimensions } : {}),
       } } : {}),
     };
   });
@@ -188,7 +191,7 @@ function filterRepairFields(result: InformationExtractionResult, feedback: Valid
     if (typeof operationId === 'string' && operation && ['ADD', 'UPDATE', 'REMOVE'].includes(operation)) {
       const currentOperation = repairOperations.get(operationId) || { operation, fields: new Set<string>() };
       if (typeof item.relatedContext?.itemId === 'string') currentOperation.itemId = item.relatedContext.itemId;
-      const member = /^items\[[^\]]+\]\.(name|weight|weightUnit|dimensions)$/u.exec(item.field)?.[1];
+      const member = /^items\[[^\]]+\]\.(name|quantity|weight|weightUnit|dimensions)$/u.exec(item.field)?.[1];
       if (member === 'weight' || member === 'weightUnit') { currentOperation.fields.add('weight'); currentOperation.fields.add('weightUnit'); }
       else if (member) currentOperation.fields.add(member);
       repairOperations.set(operationId, currentOperation);
@@ -333,6 +336,16 @@ export async function processInformationExtraction(
     const first = updateDraft(session, resolvedFields, 'CHAT', addressUpdates);
     clearResolvedPendingUpdateIssues(session, first.acceptedFields);
     rememberPendingUpdateIssues(session, first.rejectedFields);
+    const unresolvedQuantity = extracted.unresolvedFields.filter((field) => /(?:items?|quantity|weight|package|kiện|cân nặng)/iu.test(field));
+    if (unresolvedQuantity.length) {
+      const targetItem = (extracted.fields.items || []).find((item) => item.operation === 'UPDATE' && typeof item.id === 'string' && session.draft.items.some((draftItem) => draftItem.id === item.id));
+      const issue: FormValidationIssue = {
+        field: targetItem?.id ? `items[${targetItem.id}].quantity` : 'items[unresolved].quantity',
+        code: 'QUANTITY_REQUIRED',
+        message: 'Vui lòng cho biết số kiện và cân nặng là của mỗi kiện hay của cả nhóm ạ.',
+      };
+      rememberPendingUpdateIssues(session, [issue]);
+    }
     pendingFailedIssues = [...(session.pendingUpdateIssues || [])];
     traceSteps.push({ node: 'info_validation', status: first.rejectedFields.length ? 'info' : 'ok', reason: first.rejectedFields.length ? 'EXTRACT_FIELDS_REJECTED_BY_RULE_BASE' : 'EXTRACT_FIELDS_VALIDATED', detail: safeDetail({ status: first.rejectedFields.length ? 'FAIL' : first.acceptedFields.length ? 'PASS' : 'MISSING', accepted: first.acceptedFields, rejected: first.rejectedFields, versionBefore: first.versionBefore, versionAfter: first.versionAfter }) });
     traceSteps.push({ node: 'draft_update', status: first.changedFields.length ? 'ok' : 'info', reason: first.changedFields.length ? 'EXTRACT_PASS_FIELDS_SAVED' : 'EXTRACT_NO_ACCEPTED_CHANGE', detail: safeDetail({ acceptedFields: first.acceptedFields, changedFields: first.changedFields, rejectedFields: first.rejectedFields, versionBefore: first.versionBefore, versionAfter: first.versionAfter }) });
@@ -379,7 +392,7 @@ export async function processInformationExtraction(
     return { status: 'DONE', complete: true, replySource: 'RULE_BASE', draft: session.draft, validation, reply: '', traceSteps, attempts };
   }
 
-  const clarification = await clarifyInformation({ customerMessage, draft: session.draft, issues: requiredClarifications, call });
+  const clarification = await clarifyInformation({ customerMessage, history, draft: session.draft, issues: requiredClarifications, call });
   traceSteps.push(...clarification.traceSteps);
   return { status: clarification.systemError ? 'SYSTEM_ERROR' : 'NEED_CUSTOMER_INFO', complete: false, replySource: clarification.systemError ? 'RULE_BASE' : 'GEMINI', draft: session.draft, validation, reply: clarification.reply || buildRuleBaseClarification(requiredClarifications), traceSteps, attempts };
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   normalizeFormWeight,
+  validQuantity,
   validDimensions,
   validateExpressForm,
 } from '../../modules/forms/express/validator';
@@ -44,6 +45,9 @@ const normalizedName = (value: string) => value.trim().toLocaleLowerCase('vi-VN'
 export function createEmptyDraft(): ExpressFormInput { return emptyDraft(); }
 
 export function validateExpressDraft(draft: ExpressFormInput): FormValidationResult {
+  // Older in-memory/session payloads predate package quantity. Migrate only
+  // absent properties; explicit null remains unresolved and must be validated.
+  draft.items = draft.items.map((item) => ({ ...item, quantity: item.quantity === undefined ? 1 : item.quantity }));
   const base = validateExpressForm(draft);
   const addressIssues = (['pickup', 'destination'] as const)
     .map((field) => draft.addressResolution?.[field])
@@ -61,6 +65,7 @@ export function validateExpressDraft(draft: ExpressFormInput): FormValidationRes
 }
 
 export function getDraft(session: ExpressBasicSession): ExpressFormInput {
+  session.draft.items = session.draft.items.map((item) => ({ ...item, quantity: item.quantity === undefined ? 1 : item.quantity }));
   return structuredClone(session.draft);
 }
 
@@ -81,7 +86,14 @@ function fieldWasAccepted(issueField: string, acceptedFields: string[]): boolean
 
 export function clearResolvedPendingUpdateIssues(session: ExpressBasicSession, acceptedFields: string[]): void {
   if (!acceptedFields.length) return;
-  session.pendingUpdateIssues = (session.pendingUpdateIssues || []).filter((issue) => !fieldWasAccepted(issue.field, acceptedFields));
+  const quantityOrWeightWasAccepted = acceptedFields.some((field) => /^items\[[^\]]+\]\.(?:quantity|weight)$/u.test(field));
+  session.pendingUpdateIssues = (session.pendingUpdateIssues || []).filter((issue) => {
+    if (fieldWasAccepted(issue.field, acceptedFields)) return false;
+    if (issue.code !== 'QUANTITY_REQUIRED') return true;
+    if (issue.field === 'items[unresolved].quantity') return !quantityOrWeightWasAccepted;
+    const target = /^items\[([^\]]+)\]\.quantity$/u.exec(issue.field)?.[1];
+    return !target || !acceptedFields.some((field) => field === `items[${target}].quantity` || field === `items[${target}].weight`);
+  });
 }
 
 export function rememberPendingUpdateIssues(session: ExpressBasicSession, issues: FormValidationIssue[]): void {
@@ -98,6 +110,7 @@ export function validateDraftPatch(
   pendingIssues: FormValidationIssue[] = [],
 ): Omit<DraftPatchResult, 'versionBefore' | 'versionAfter' | 'hasAcceptedFields'> {
   const draft = structuredClone(current);
+  draft.items = draft.items.map((item) => ({ ...item, quantity: item.quantity === undefined ? 1 : item.quantity }));
   const acceptedFields: string[] = [];
   const rejectedFields: FormValidationIssue[] = [];
   const changedFields: string[] = [];
@@ -176,7 +189,7 @@ export function validateDraftPatch(
         const path = `items[${operationId}]`;
         if (!isRecord(rawItem)) { reject(path, 'INVALID_ITEM', 'Thông tin mặt hàng không hợp lệ.'); return; }
         if (source === 'CHAT' && !suppliedOperationId) { reject(`${path}.operationId`, 'INVALID_OPERATION_ID', 'Thao tác mặt hàng cần định danh ổn định.'); return; }
-        const allowedItemKeys = new Set(['operationId', 'operation', 'id', 'name', 'weight', 'weightUnit', 'dimensions']);
+        const allowedItemKeys = new Set(['operationId', 'operation', 'id', 'name', 'quantity', 'weight', 'weightUnit', 'dimensions']);
         for (const key of Object.keys(rawItem)) if (!allowedItemKeys.has(key)) reject(`${path}.${key}`, 'UNEXPECTED_FIELD', 'Trường mặt hàng không được hỗ trợ.');
         if (typeof rawItem.operationId === 'string' && rawItem.operationId.length > 100) { reject(`${path}.operationId`, 'INVALID_OPERATION_ID', 'Định danh thao tác mặt hàng không hợp lệ.'); return; }
         const itemOperation = source === 'CHAT' && ['ADD', 'UPDATE', 'REMOVE'].includes(String(rawItem.operation))
@@ -199,7 +212,7 @@ export function validateDraftPatch(
               ? draft.items.filter((entry) => !removalSet.has(entry.id)).length
               : draft.items.length;
             if (effectiveItemCount >= 20) { reject(path, 'ITEM_LIMIT_EXCEEDED', 'Form giới hạn tối đa 20 mặt hàng.'); return; }
-            item = { id: typeof rawItem.id === 'string' && rawItem.id ? rawItem.id : randomUUID(), name: '', weight: null, weightUnit: 'kg', dimensions: null };
+            item = { id: typeof rawItem.id === 'string' && rawItem.id ? rawItem.id : randomUUID(), name: '', quantity: rawItem.quantity === undefined ? 1 : null, weight: null, weightUnit: 'kg', dimensions: null };
             draft.items.push(item);
             createdItem = true;
             changedFields.push(`${path}.created`);
@@ -212,7 +225,7 @@ export function validateDraftPatch(
             reject(`${path}.id`, 'INVALID_ITEM_ID', 'Mã mặt hàng mới không hợp lệ hoặc đã tồn tại.');
             return;
           }
-          item = { id: requestedId || randomUUID(), name: '', weight: null, weightUnit: 'kg', dimensions: null };
+          item = { id: requestedId || randomUUID(), name: '', quantity: null, weight: null, weightUnit: 'kg', dimensions: null };
           draft.items.push(item);
           createdItem = true;
           changedFields.push(`${path}.created`);
@@ -263,6 +276,17 @@ export function validateDraftPatch(
             if (item.name !== name.trim()) { item.name = name.trim(); changedFields.push(`${itemPrefix}.name`); }
             acceptedFields.push(`${itemPrefix}.name`);
           } else if (name.trim()) reject(`${itemPrefix}.name`, 'CARGO_NAME_REQUIRED', 'Vui lòng nhập tên hàng cụ thể.');
+        }
+        if ('quantity' in rawItem) {
+          const value = rawItem.quantity;
+          if (value === null && source === 'CHAT') {
+            // Null means no new quantity information; preserve the draft.
+          } else if (!validQuantity(value)) {
+            reject(`${itemPrefix}.quantity`, 'INVALID_QUANTITY', 'Số lượng kiện phải là số nguyên lớn hơn 0.');
+          } else {
+            if (item.quantity !== value) { item.quantity = value; changedFields.push(`${itemPrefix}.quantity`); }
+            acceptedFields.push(`${itemPrefix}.quantity`);
+          }
         }
         if ('weight' in rawItem) {
           const value = rawItem.weight;

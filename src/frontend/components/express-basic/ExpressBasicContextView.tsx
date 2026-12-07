@@ -60,7 +60,7 @@ export function ExpressBasicContextView({ state, syncState, mode, onReset }: Pro
           <p className="text-xs font-semibold text-slate-600">Hàng hóa ({items.length})</p>
           {items.length ? items.map((item, index) => <div key={item.id || index} className="rounded-lg bg-slate-50 p-2 text-sm">
             <p className="font-medium text-slate-800">{index + 1}. {item.name || 'Chưa có tên'}</p>
-            <p className="mt-1 text-xs text-slate-500">Cân nặng: {item.weight == null ? 'Chưa có' : `${item.weight} ${item.weightUnit}`} · Kích thước: {item.dimensions ? `${item.dimensions.length ?? '–'} × ${item.dimensions.width ?? '–'} × ${item.dimensions.height ?? '–'} cm` : 'Chưa có'}</p>
+            <p className="mt-1 text-xs text-slate-500">{item.quantity == null ? 'Chưa xác định số kiện' : `${item.quantity} kiện`} · Cân nặng mỗi kiện: {item.weight == null ? 'Chưa có' : `${item.weight} ${item.weightUnit}`} · Kích thước mỗi kiện: {item.dimensions ? `${item.dimensions.length ?? '–'} × ${item.dimensions.width ?? '–'} × ${item.dimensions.height ?? '–'} cm` : 'Chưa có'}</p>
           </div>) : <p className="text-sm text-slate-500">Chưa có mặt hàng.</p>}
         </div>
       </section>

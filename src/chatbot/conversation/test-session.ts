@@ -1,8 +1,27 @@
 import { randomUUID } from 'node:crypto';
 import { removeTestExpressSessions } from '../express-basic/session';
+import { safeDetail } from '../chains/trace';
 import type { PauseReason } from './control';
 
 export const TEST_SESSION_TTL_MS = 30 * 60 * 1000;
+
+export interface TestTraceEvent {
+  id: string;
+  source: 'CHAT' | 'FORM' | 'CONTROL';
+  timestamp: number;
+  customerMessage?: string;
+  botReply?: string;
+  deliveryStatus: 'SENT' | 'NOT_SENT' | 'SUPPRESSED' | 'UNKNOWN' | 'NOT_APPLICABLE';
+  aiTrace?: unknown;
+  detail?: unknown;
+}
+
+function redactTestTraceSecrets<T>(value: T): T {
+  if (typeof value === 'string') return value.replace(/([?&]t=)[a-f0-9]{64}(?=[&#\s]|$)/giu, '$1[REDACTED]') as T;
+  if (Array.isArray(value)) return value.map(redactTestTraceSecrets) as T;
+  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactTestTraceSecrets(item)])) as T;
+  return value;
+}
 
 export interface TestSandboxSession {
   id: string;
@@ -19,6 +38,7 @@ export interface TestSandboxSession {
   pauseReason: PauseReason | null;
   pausedAt: string | null;
   messages: Array<{ role: 'user' | 'model'; content: string; timestamp: number; aiTrace?: unknown }>;
+  traceEvents: TestTraceEvent[];
 }
 
 const sessions = new Map<string, TestSandboxSession>();
@@ -42,6 +62,18 @@ export function getTestSessionById(id: string, now = Date.now()): TestSandboxSes
 
 export function isCurrentTestSession(session: TestSandboxSession): boolean {
   return getTestSessionById(session.id) === session;
+}
+
+export function recordTestTrace(
+  session: TestSandboxSession,
+  event: Omit<TestTraceEvent, 'id' | 'timestamp'>,
+): void {
+  if (!isCurrentTestSession(session)) return;
+  session.traceEvents.push({
+    id: randomUUID(),
+    timestamp: Date.now(),
+    ...redactTestTraceSecrets(safeDetail(event)),
+  } as TestTraceEvent);
 }
 
 export function findTestSession(oaId: string, customerIds: string[]): TestSandboxSession | undefined {
@@ -84,7 +116,7 @@ export function startTestSession(input: { oaId: string; customerId: string; reci
     recipientUserId: input.recipientUserId, aliases, createdAt: now,
     expiresAt: now + TEST_SESSION_TTL_MS, customerMessageCount: 0,
     consecutiveSpamCount: 0, processedCustomerMessageIds: [], isPaused: false,
-    pauseReason: null, pausedAt: null, messages: [],
+    pauseReason: null, pausedAt: null, messages: [], traceEvents: [],
   };
   sessions.set(session.id, session);
   for (const alias of aliases) aliasIndex.set(aliasKey(session.oaId, alias), session.id);
@@ -104,6 +136,7 @@ export function destroyTestSession(id: string): boolean {
   for (const [key, value] of aliasIndex) if (value === id) aliasIndex.delete(key);
   removeTestExpressSessions(session.oaId, session.id);
   session.messages.length = 0;
+  session.traceEvents.length = 0;
   session.processedCustomerMessageIds.length = 0;
   console.info('[TEST_SESSION_DESTROYED]');
   return true;

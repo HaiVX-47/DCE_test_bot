@@ -1,12 +1,13 @@
 import './setup';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { ThinkingLevel, type ModelCall } from '../src/chatbot/services/gemini-client';
+import { ThinkingLevel, recentHistory, type ModelCall } from '../src/chatbot/services/gemini-client';
 import { ChainError } from '../src/chatbot/chains/trace';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
 import { processInformationExtraction, validateInformationResult } from '../src/chatbot/express-basic/info/extraction';
 import { INFORMATION_EXTRACTION_SCHEMA } from '../src/chatbot/express-basic/info/schema';
 import { INFORMATION_EXTRACTION_SYSTEM } from '../src/chatbot/express-basic/info/prompt';
+import { INFORMATION_CLARIFICATION_SYSTEM } from '../src/chatbot/express-basic/info/prompt';
 import { EXPRESS_BASIC_INTENTS, type ExpressBasicAnalysis, type ExpressBasicSession } from '../src/chatbot/express-basic/types';
 import { EXPRESS_BASIC_SYSTEM, EXPRESS_BASIC_SCHEMA } from '../src/chatbot/express-basic/prompt';
 import { validateAnalysis } from '../src/chatbot/express-basic/validator';
@@ -22,13 +23,15 @@ const extraction = (inputFields: Record<string, unknown>, status: 'DONE' | 'NEED
     ...inputFields,
   };
   if (Array.isArray(fields.items)) {
-    fields.items = fields.items.map((rawItem: any, index: number) => ({
+    fields.items = fields.items.map((rawItem: any, index: number) => {
+      const operation = rawItem.operation || (rawItem.id ? 'UPDATE' : 'ADD');
+      return {
       operationId: `test-op-${index}-${String(rawItem.name || 'item').toLowerCase().replace(/[^a-z0-9]+/gu, '-')}`,
-      operation: rawItem.operation || (rawItem.id ? 'UPDATE' : 'ADD'),
+      operation,
       id: rawItem.id ?? null,
-      name: null, weight: null, weightUnit: null, dimensions: null,
+      name: null, quantity: operation === 'ADD' ? 1 : null, weight: null, weightUnit: null, dimensions: null,
       ...rawItem,
-    }));
+    }; });
   }
   return { status, fields, unresolvedFields: [] };
 };
@@ -518,6 +521,52 @@ test('missing fields do not trigger repair; only extraction and clarification ru
   assert.ok(!result.aiTrace?.steps.some((step) => step.node === 'info_repair'));
 });
 
+test('information clarification receives the same last seven history messages as extraction', async () => {
+  clearExpressBasicSessionsForTests();
+  const current = session('clarification-history-window');
+  const customerMessage = 'Tôi muốn gửi hàng';
+  const priorHistory = Array.from({ length: 10 }, (_, index) => ({
+    role: (index % 2 === 0 ? 'user' : 'model') as 'user' | 'model',
+    content: `history-${index}`,
+  }));
+  // Some callers may have already appended the current user turn. recentHistory
+  // must remove that duplicate before handing context to either Gemini step.
+  priorHistory.push({ role: 'user', content: customerMessage });
+  current.history = structuredClone(priorHistory);
+  let extractionHistory: unknown;
+  let clarificationHistory: unknown;
+  let callCount = 0;
+  const call: ModelCall = async (_system, input) => {
+    callCount += 1;
+    if ((input as any).message !== undefined) return { value: analysis('PROVIDE_INFO'), detail: {} };
+    if ((input as any).mode === 'EXTRACT') {
+      extractionHistory = (input as any).history;
+      return { value: extraction({}), detail: {} };
+    }
+    if ((input as any).requiredClarifications) {
+      clarificationHistory = (input as any).history;
+      return { value: { reply: 'Anh/chị cho em xin địa chỉ lấy hàng ạ.' }, detail: {} };
+    }
+    throw new Error('Unexpected Gemini call');
+  };
+
+  const result = await processExpressBasic(current, customerMessage, call);
+  const expected = recentHistory(priorHistory, customerMessage);
+  assert.equal(expected.length, 7);
+  assert.deepEqual(extractionHistory, expected);
+  assert.deepEqual(clarificationHistory, expected);
+  assert.equal(callCount, 3);
+  assert.equal(result.aiTrace?.replySource, 'RULE_BASE');
+  const clarificationTrace = result.aiTrace?.steps.find((step) => step.node === 'info_clarification');
+  assert.deepEqual((clarificationTrace?.detail as any)?.input?.history, expected);
+  assert.equal((clarificationTrace?.detail as any)?.historyCount, 7);
+  assert.equal((clarificationTrace?.detail as any)?.systemPrompt, INFORMATION_CLARIFICATION_SYSTEM);
+  assert.equal((clarificationTrace?.detail as any)?.output?.reply, 'Anh/chị cho em xin địa chỉ lấy hàng ạ.');
+  assert.match(result.reply, /cung cấp thông tin qua biểu mẫu/u);
+  assert.equal(JSON.stringify(clarificationTrace?.detail).includes(customerMessage), true);
+  clearExpressBasicSessionsForTests();
+});
+
 test('address normalization timeout is traced separately and never triggers REPAIR', async () => {
   clearExpressBasicSessionsForTests();
   const current = session('address-timeout');
@@ -601,7 +650,7 @@ test('accepts multiple clearly separated items from an initially empty draft', (
 
 test('ambiguous unmatched item does not overwrite or append to an existing draft', () => {
   const draft = createEmptyDraft();
-  draft.items = [{ id: 'book', name: 'Sách', weight: 2, weightUnit: 'kg', dimensions: null }];
+  draft.items = [{ id: 'book', name: 'Sách', quantity: 1, weight: 2, weightUnit: 'kg', dimensions: null }];
   const current = session('ambiguous-test'); current.draft = draft;
   const merged = updateDraft(current, { items: [{ operationId: 'update-docs', operation: 'UPDATE', id: null, name: 'Tài liệu', weight: 1, weightUnit: 'kg' }] }, 'CHAT');
   assert.equal(merged.draft.items.length, 1);
@@ -611,7 +660,7 @@ test('ambiguous unmatched item does not overwrite or append to an existing draft
 
 test('incomplete dimensions are logged and previous valid values are preserved', () => {
   const draft = createEmptyDraft();
-  draft.items = [{ id: 'book', name: 'Sách', weight: 3, weightUnit: 'kg', dimensions: null }];
+  draft.items = [{ id: 'book', name: 'Sách', quantity: 1, weight: 3, weightUnit: 'kg', dimensions: null }];
   const current = session('dimensions-test'); current.draft = draft;
   const merged = updateDraft(current, { items: [{ name: 'Sách', dimensions: { length: 30, width: 20 } }] }, 'FORM');
   assert.equal(merged.draft.items[0].weight, 3);
@@ -638,7 +687,7 @@ test('information output requires every top-level and item field while permittin
   const itemSchema = fieldsSchema.properties.items.items;
   assert.deepEqual(fieldsSchema.required, ['pickup', 'destination', 'items', 'deliveryTime', 'notes']);
   assert.equal(fieldsSchema.properties.items.nullable, true);
-  assert.deepEqual(itemSchema.required, ['operationId', 'operation', 'id', 'name', 'weight', 'weightUnit', 'dimensions']);
+  assert.deepEqual(itemSchema.required, ['operationId', 'operation', 'id', 'name', 'quantity', 'weight', 'weightUnit', 'dimensions']);
   assert.equal(fieldsSchema.properties.pickup.nullable, true);
   assert.equal(itemSchema.properties.dimensions.nullable, true);
   assert.deepEqual((INFORMATION_EXTRACTION_SCHEMA as any).required, ['status', 'fields', 'unresolvedFields']);
@@ -653,7 +702,7 @@ test('explicit ADD creates a new item ID without matching the existing item name
   current.draft = {
     pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội',
     destination: '123 Lạch Tray, Phường Lạch Tray, Quận Ngô Quyền, Hải Phòng',
-    items: [{ id: 'fruit-5kg', name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null }],
+    items: [{ id: 'fruit-5kg', name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }],
     deliveryTime: 'Chiều mai khoảng 14h',
     notes: '',
   };
@@ -683,8 +732,8 @@ test('UPDATE modifies one matched item while REMOVE deletes only its identified 
   const current = session('update-remove-operation');
   current.draft = createEmptyDraft();
   current.draft.items = [
-    { id: 'fruit-5kg', name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null },
-    { id: 'clothes-10kg', name: 'Quần áo', weight: 10, weightUnit: 'kg', dimensions: null },
+    { id: 'fruit-5kg', name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null },
+    { id: 'clothes-10kg', name: 'Quần áo', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null },
   ];
   const updated = updateDraft(current, { items: [{ operationId: 'update-fruit', operation: 'UPDATE', id: 'fruit-5kg', name: 'Hoa quả', weight: 6, weightUnit: 'kg' }] }, 'CHAT');
   assert.equal(updated.draft.items.length, 2);
@@ -703,7 +752,7 @@ test('REPAIR cannot guess an UPDATE target or rename another item to bypass ITEM
   current.draft = {
     pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội',
     destination: '123 Lạch Tray, Phường Lạch Tray, Quận Ngô Quyền, Hải Phòng',
-    items: [{ id: 'fruit-5kg', name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null }],
+    items: [{ id: 'fruit-5kg', name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }],
     deliveryTime: 'Chiều mai khoảng 14h', notes: '',
   };
   let repairs = 0;
@@ -715,7 +764,7 @@ test('REPAIR cannot guess an UPDATE target or rename another item to bypass ITEM
   });
   assert.equal(repairs, 1);
   assert.equal(current.draft.items.length, 1);
-  assert.deepEqual(current.draft.items[0], { id: 'fruit-5kg', name: 'Hoa quả', weight: 5, weightUnit: 'kg', dimensions: null });
+  assert.deepEqual(current.draft.items[0], { id: 'fruit-5kg', name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null });
   assert.ok(result.validation.rejected.some((issue) => issue.code === 'ITEM_TARGET_UNCLEAR'));
   const repairTrace = result.traceSteps.find((step) => step.node === 'info_repair_validation');
   assert.equal((repairTrace?.detail as any).appliedRepairFields?.some((field: string) => field.endsWith('.name')), false);
@@ -727,7 +776,7 @@ test('null extraction fields do not overwrite accepted draft and trace stores pr
   current.draft = {
     pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội',
     destination: '123 Lạch Tray, Phường Lạch Tray, Quận Ngô Quyền, Hải Phòng',
-    items: [{ id: 'stable-item', name: 'Hồ sơ', weight: 1, weightUnit: 'kg', dimensions: null }],
+    items: [{ id: 'stable-item', name: 'Hồ sơ', quantity: 1, weight: 1, weightUnit: 'kg', dimensions: null }],
     deliveryTime: 'Chiều mai khoảng 14h', notes: 'Gọi trước khi giao',
   };
   const response = extraction({});

@@ -9,7 +9,7 @@ import { extractGoogleMapsMetadata, parseGoogleMapsLocation } from '../src/share
 import type { ExpressFormInput } from '../src/modules/forms/express/types';
 
 const fullDraft = (): ExpressFormInput => ({
-  pickup: '', destination: '', items: [{ id: 'item-1', name: 'Hồ sơ', weight: 1, weightUnit: 'kg', dimensions: null }], deliveryTime: 'Chiều mai', notes: '',
+  pickup: '', destination: '', items: [{ id: 'item-1', name: 'Hồ sơ', quantity: 1, weight: 1, weightUnit: 'kg', dimensions: null }], deliveryTime: 'Chiều mai', notes: '',
 });
 
 function normalizingCall(address: string, levels: unknown[] = []): ModelCall {

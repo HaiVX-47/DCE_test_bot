@@ -2,7 +2,7 @@ import './setup';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { clearExpressBasicSessionsForTests, ensureFormToken, getOrCreateZaloSession, getSessionByFormToken, getTestExpressSession, getZaloSessionForCrm, isCurrentSession } from '../src/chatbot/express-basic/session';
-import { addAuthenticatedAliases, clearTestSessionsForTests, findTestSession, getTestSessionById, startTestSession } from '../src/chatbot/conversation/test-session';
+import { addAuthenticatedAliases, clearTestSessionsForTests, findTestSession, getTestSessionById, isCurrentTestSession, recordTestTrace, startTestSession } from '../src/chatbot/conversation/test-session';
 
 function withTestOwner(testSession: ReturnType<typeof startTestSession>['session']) {
   return {
@@ -110,6 +110,37 @@ test('authenticated alias additions reject collisions instead of merging two tes
     startTestSession({ oaId: 'oa-4', customerId: 'b', recipientUserId: 'b', aliases: ['b'] });
     assert.throws(() => addAuthenticatedAliases(a, ['b']), /TEST_SESSION_OWNER_CONFLICT/);
     assert.equal(findTestSession('oa-4', ['a'])?.id, a.id);
+  } finally {
+    clearTestSessionsForTests();
+    if (previous === undefined) delete process.env.ZALO_TEST_OPEN;
+    else process.env.ZALO_TEST_OPEN = previous;
+  }
+});
+
+test('test trace events are retained per session, redact form tokens, and are cleared on expiry', () => {
+  const previous = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
+  try {
+    const session = startTestSession({ oaId: 'oa-trace', customerId: 'trace-user', recipientUserId: 'trace-user', aliases: ['trace-user'] }).session;
+    for (let index = 0; index < 12; index += 1) {
+      recordTestTrace(session, {
+        source: index % 2 ? 'FORM' : 'CHAT',
+        deliveryStatus: index % 2 ? 'NOT_APPLICABLE' : 'SENT',
+        customerMessage: `message-${index}`,
+        aiTrace: { steps: [{ node: 'final', detail: { formUrl: `https://example.test/form?t=${'a'.repeat(64)}` } }] },
+      });
+    }
+
+    assert.equal(session.traceEvents.length, 12);
+    assert.equal(session.traceEvents[0].customerMessage, 'message-0');
+    assert.equal(session.traceEvents[11].source, 'FORM');
+    assert.equal(JSON.stringify(session.traceEvents).includes('a'.repeat(64)), false);
+
+    session.expiresAt = Date.now() - 1;
+    assert.equal(isCurrentTestSession(session), false);
+    assert.equal(session.traceEvents.length, 0);
+    recordTestTrace(session, { source: 'CONTROL', deliveryStatus: 'SUPPRESSED' });
+    assert.equal(session.traceEvents.length, 0);
   } finally {
     clearTestSessionsForTests();
     if (previous === undefined) delete process.env.ZALO_TEST_OPEN;

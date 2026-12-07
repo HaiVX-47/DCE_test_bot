@@ -12,7 +12,7 @@ test('CRM Express context reads only exact existing Zalo owner/session and never
   clearExpressBasicSessionsForTests();
   const owner = { channel: 'ZALO' as const, oaId: 'oa-context-test', customerId: 'crm-customer-context', recipientUserId: 'recipient-context', conversationSessionId: 'crm-chat-session-context' };
   const session = getOrCreateZaloSession(owner, ['crm-customer-context', 'crm-alias-context']).session;
-  session.draft.items = [{ id: 'one-item', name: 'Hoa quả', weight: 7, weightUnit: 'kg', dimensions: null }];
+  session.draft.items = [{ id: 'one-item', name: 'Hoa quả', quantity: 1, weight: 7, weightUnit: 'kg', dimensions: null }];
   session.draftVersion = 3;
   session.lastIntent = 'PROVIDE_INFO';
   const experiment = getOrCreateSession('context-experiment');
