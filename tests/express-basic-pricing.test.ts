@@ -43,7 +43,7 @@ async function withFormsServer(run: (base: string) => Promise<void>) {
   finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
 }
 
-const analysis = (intent: ExpressBasicAnalysis['intent'], reply = ''): ExpressBasicAnalysis => ({ intent, matchedIntents: [intent], reason: 'mock test', reply, spamAssessment: { isSpam: false, reason: 'valid test message' }, inquiryTarget: null });
+const analysis = (intent: ExpressBasicAnalysis['intent'], reply = ''): ExpressBasicAnalysis => ({ intent, matchedIntents: [intent], reason: 'mock test', reply, spamAssessment: { isSpam: false, reason: 'valid test message' } });
 
 test('incomplete draft is not priced', () => {
   clearExpressBasicSessionsForTests();
@@ -341,18 +341,74 @@ test('one item with dimensions and no weight is priced by the legacy volumetric 
   }
 });
 
-test('price inquiry against a valid quote does not create another quote version', async () => {
+test('INQUIRY uses Gemini reply without recreating or replaying the quote', async () => {
   clearExpressBasicSessionsForTests();
   const session = readySession('quote-price-inquiry');
   const quote = maybeGenerateQuote(session, { source: 'CHAT' }).quote!;
+  const draftBefore = structuredClone(session.draft);
+  const versionBefore = session.draftVersion;
+  const quotesBefore = structuredClone(session.quoteHistory);
+  const deliveryBefore = structuredClone(session.quoteDelivery);
+  const geminiReply = 'Dạ, đây là mức giá dự kiến hiện tại ạ.';
+  let calls = 0;
   const call: ModelCall = async (_system, input) => {
+    calls++;
     assert.equal((input as any).currentQuote.quoteVersion, quote.quoteVersion);
-    return { value: { ...analysis('INQUIRY', 'Giá dự kiến hiện tại là như báo giá.'), inquiryTarget: 'CURRENT_QUOTE' }, detail: {} };
+    return { value: analysis('INQUIRY', geminiReply), detail: {} };
   };
   const response = await processExpressBasic(session, 'Báo giá hiện tại bao nhiêu?', call);
-  assert.equal(response.quoteVersion, quote.quoteVersion);
+  assert.equal(response.intent, 'INQUIRY');
+  assert.equal(response.reply, geminiReply);
+  assert.equal(response.aiTrace?.replySource, 'GEMINI');
+  assert.equal(calls, 1);
+  assert.equal(response.quoteVersion, undefined);
+  assert.equal(session.draftVersion, versionBefore);
+  assert.deepEqual(session.draft, draftBefore);
+  assert.deepEqual(session.quoteHistory, quotesBefore);
+  assert.deepEqual(session.quoteDelivery, deliveryBefore);
+  assert.ok(!response.aiTrace?.steps.some((step) => step.node === 'pricing_calculation' || step.node === 'quote_history_update'));
   assert.equal(session.quoteHistory.length, 1);
-  assert.equal(response.reply, quote.reply);
+  clearExpressBasicSessionsForTests();
+});
+
+test('Gemini receives only the last five quote records without truncating session history', async () => {
+  clearExpressBasicSessionsForTests();
+  const session = readySession('quote-context-limit');
+  for (let index = 0; index < 7; index++) {
+    maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: true });
+  }
+  assert.equal(session.quoteHistory.length, 7);
+
+  const call: ModelCall = async (_system, input) => {
+    const context = input as any;
+    assert.equal(context.quoteHistory.length, 5);
+    assert.deepEqual(context.quoteHistory.map((quote: any) => quote.quoteVersion), [3, 4, 5, 6, 7]);
+    return { value: analysis('INQUIRY', 'Dạ, em xin giải thích về các báo giá ạ.'), detail: {} };
+  };
+  await processExpressBasic(session, 'Tại sao giá lại thay đổi?', call);
+  assert.equal(session.quoteHistory.length, 7);
+  clearExpressBasicSessionsForTests();
+});
+
+test('expired current quote is null in Gemini context; INQUIRY does not refresh pricing', async () => {
+  clearExpressBasicSessionsForTests();
+  const session = readySession('quote-inquiry-expired');
+  const quote = maybeGenerateQuote(session, { source: 'CHAT' }).quote!;
+  quote.expiresAt = Date.now() - 1;
+  const quoteCountBefore = session.quoteHistory.length;
+  let calls = 0;
+  const call: ModelCall = async (_system, input) => {
+    calls++;
+    assert.equal((input as any).currentQuote, null);
+    assert.equal((input as any).quoteHistory.at(-1).quoteVersion, quote.quoteVersion);
+    return { value: analysis('INQUIRY', 'Dạ, hiện em chưa có báo giá còn hiệu lực để xác nhận ạ.'), detail: {} };
+  };
+  const response = await processExpressBasic(session, 'Giá hiện tại bao nhiêu?', call);
+  assert.equal(response.reply, 'Dạ, hiện em chưa có báo giá còn hiệu lực để xác nhận ạ.');
+  assert.equal(response.quoteVersion, undefined);
+  assert.equal(calls, 1);
+  assert.equal(session.quoteHistory.length, quoteCountBefore);
+  assert.ok(!response.aiTrace?.steps.some((step) => step.node === 'pricing_calculation'));
   clearExpressBasicSessionsForTests();
 });
 

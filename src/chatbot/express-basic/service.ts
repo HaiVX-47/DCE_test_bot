@@ -4,7 +4,6 @@ import { ChainError, errorDetail, safeDetail } from '../chains/trace';
 import type { AITrace, AITraceStep } from '../../shared/types';
 import type { ExpressBasicAnalysis, ExpressBasicResponse, ExpressBasicSession } from './types';
 import { EXPRESS_BASIC_SCHEMA, EXPRESS_BASIC_SYSTEM } from './prompt';
-import { EXPRESS_BUSINESS_KNOWLEDGE } from './knowledge';
 import { EXPRESS_FORM_PATH, EXPRESS_REPLIES, getExpressFormBaseUrl, INTENT_PRIORITY, resolveIntentPriority } from './rules';
 import { validateAnalysis } from './validator';
 import { ensureFormToken, invalidateFormToken } from './session';
@@ -54,14 +53,14 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
     const currentQuote = getValidCurrentQuote(session);
     const currentValidation = getCurrentValidation(session);
     steps.push({ node: 'draft_read', status: 'info', reason: 'LATEST_SESSION_DRAFT_SENT_TO_EXPRESS_BASIC', detail: safeDetail({ draftVersion: session.draftVersion, draft: session.draft }) });
+    const recentQuotes = buildPublicQuoteHistory(session, 5);
     const output = await guardedCall(EXPRESS_BASIC_SYSTEM, {
       message,
       history: recentHistory(session.history, message),
       currentInfo: session.draft,
       currentValidation,
-      currentQuote: currentQuote ? { quoteVersion: currentQuote.quoteVersion, draftVersion: currentQuote.draftVersion, status: currentQuote.status, services: currentQuote.services, surcharges: currentQuote.surcharges, changedFields: currentQuote.changedFields, reply: currentQuote.reply } : null,
-      quoteHistory: buildPublicQuoteHistory(session),
-      businessKnowledge: EXPRESS_BUSINESS_KNOWLEDGE,
+      currentQuote: currentQuote ? toPublicQuote(currentQuote) : null,
+      quoteHistory: recentQuotes,
     }, EXPRESS_BASIC_SCHEMA, ThinkingLevel.MINIMAL);
     const rawOutput = output.value;
     const analysis: ExpressBasicAnalysis = validateAnalysis(rawOutput);
@@ -82,7 +81,14 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
     };
     const geminiElapsedMs = Date.now() - startedAt;
     steps.push({ node: 'gemini_intent', status: 'ok', reason: 'GEMINI_DETECTED_MATCHED_INTENTS', elapsedMs: geminiElapsedMs,
-      detail: safeDetail({ systemPrompt: EXPRESS_BASIC_SYSTEM, ...metrics, elapsedMs: geminiElapsedMs, input: { message, currentInfo: session.draft }, output: rawOutput }) });
+      detail: safeDetail({ systemPrompt: EXPRESS_BASIC_SYSTEM, ...metrics, elapsedMs: geminiElapsedMs, input: {
+        message,
+        currentInfo: session.draft,
+        currentValidation,
+        currentQuoteVersion: currentQuote?.quoteVersion ?? null,
+        quoteHistoryVersions: recentQuotes.map((quote) => quote.quoteVersion),
+        quoteHistoryCount: recentQuotes.length,
+      }, output: rawOutput }) });
     if (!finalIntent) {
       steps.push({ node: 'intent_priority_resolution', status: 'error', reason: 'INVALID_INTENT_OUTPUT', detail: safeDetail({ geminiIntent: analysis.intent, matchedIntents: rawMatchedIntents, recognizedMatchedIntents: analysis.matchedIntents, invalidMatchedIntents, finalIntent: null, overridden: false }) });
       const fallback = EXPRESS_REPLIES.fallback;
@@ -176,21 +182,16 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
         break;
       }
       case 'INQUIRY': {
-        if (!overridden && analysis.inquiryTarget === 'CURRENT_QUOTE') {
-          const quoteResult = maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: !currentQuote });
-          steps.push(...quoteResult.traceSteps);
-          quoteForResponse = quoteResult.quote;
-        }
-        if (quoteForResponse) {
-          reply = quoteForResponse.reply;
-          source = 'rule';
-          replySource = 'RULE_BASE';
-        } else {
-          reply = usableGeminiReply || EXPRESS_REPLIES.fallback;
-          source = usableGeminiReply ? 'gemini' : 'rule';
-          replySource = usableGeminiReply ? 'GEMINI' : 'RULE_BASE';
-        }
-        steps.push({ node: 'express_knowledge_reply', status: 'ok', reason: quoteForResponse ? 'INQUIRY_ANSWERED_FROM_CURRENT_QUOTE' : 'GEMINI_REPLY_FROM_PROVIDED_CONTEXT', detail: safeDetail({ intent: finalIntent, overridden, quoteVersion: quoteForResponse?.quoteVersion || null, reply }) });
+        reply = usableGeminiReply || EXPRESS_REPLIES.fallback;
+        source = usableGeminiReply ? 'gemini' : 'rule_fallback';
+        replySource = usableGeminiReply ? 'GEMINI' : 'RULE_FALLBACK';
+        steps.push({ node: 'express_knowledge_reply', status: usableGeminiReply ? 'ok' : 'info', reason: usableGeminiReply ? 'INQUIRY_ANSWERED_BY_GEMINI' : 'INQUIRY_EMPTY_REPLY_FALLBACK', detail: safeDetail({
+          intent: finalIntent,
+          overridden,
+          currentQuoteVersion: currentQuote?.quoteVersion ?? null,
+          quoteHistoryCount: recentQuotes.length,
+          reply,
+        }) });
         break;
       }
       case 'SUPPORT': reply = usableGeminiReply || EXPRESS_REPLIES.fallback; source = usableGeminiReply ? 'gemini' : 'rule'; replySource = usableGeminiReply ? 'GEMINI' : 'RULE_BASE'; steps.push({ node: 'express_knowledge_reply', status: 'ok', reason: 'GEMINI_REPLY_FROM_PROVIDED_KNOWLEDGE', detail: safeDetail({ intent: finalIntent, overridden, reply }) }); break;

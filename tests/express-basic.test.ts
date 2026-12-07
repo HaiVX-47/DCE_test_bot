@@ -14,7 +14,7 @@ import { createEmptyDraft, updateDraft } from '../src/chatbot/express-basic/draf
 import { clearExpressBasicSessionsForTests, ensureFormToken, getExperimentSession, getOrCreateSession, getSessionByFormToken, isCurrentSession, replaceClosedSessionWithNewOrder } from '../src/chatbot/express-basic/session';
 import { EXPRESS_FORM_PATH, EXPRESS_REPLIES, getExpressFormBaseUrl, INTENT_PRIORITY, resolveIntentPriority } from '../src/chatbot/express-basic/rules';
 
-const analysis = (intent: ExpressBasicAnalysis['intent'], reply = '', matchedIntents: ExpressBasicAnalysis['matchedIntents'] = [intent]): ExpressBasicAnalysis => ({ intent, matchedIntents, reason: `mock ${intent}`, reply, spamAssessment: { isSpam: false, reason: 'valid test conversation' }, inquiryTarget: null });
+const analysis = (intent: ExpressBasicAnalysis['intent'], reply = '', matchedIntents: ExpressBasicAnalysis['matchedIntents'] = [intent]): ExpressBasicAnalysis => ({ intent, matchedIntents, reason: `mock ${intent}`, reply, spamAssessment: { isSpam: false, reason: 'valid test conversation' } });
 const modelCall = (value: unknown): ModelCall => async () => ({ value, detail: { model: 'mock-gemini', metadata: { promptTokenCount: 10, candidatesTokenCount: 4, totalTokenCount: 14 } } });
 const extraction = (inputFields: Record<string, unknown>, status: 'DONE' | 'NEED_CUSTOMER_INFO' = 'DONE') => {
   const fields: Record<string, unknown> = {
@@ -60,6 +60,7 @@ test('runtime validator accepts seven intents and rejects malformed output', () 
   assert.throws(() => validateAnalysis(null), /NOT_OBJECT/);
   assert.throws(() => validateAnalysis({ ...analysis('GREETING'), intent: 'TOUR' }), /INVALID_INTENT/);
   assert.throws(() => validateAnalysis({ ...analysis('GREETING'), fields: {} }), /UNEXPECTED_RESULT_PROPERTY/);
+  assert.throws(() => validateAnalysis({ ...analysis('INQUIRY'), inquiryTarget: 'CURRENT_QUOTE' }), /UNEXPECTED_RESULT_PROPERTY/);
   assert.equal(validateAnalysis({ ...analysis('PROVIDE_INFO', 'unexpected') }).intent, 'PROVIDE_INFO');
   assert.throws(() => validateAnalysis({ ...analysis('GREETING'), extra: true }), /UNEXPECTED_RESULT_PROPERTY/);
   assert.deepEqual(validateAnalysis({ ...analysis('GREETING'), matchedIntents: ['GREETING', 'NOT_AN_INTENT', 'GREETING'] }).matchedIntents, ['GREETING', 'GREETING']);
@@ -103,7 +104,7 @@ test('intent precedence is one canonical order and resolves all required candida
   for (const [matched, expected] of cases) assert.equal(resolveIntentPriority(matched), expected);
   assert.equal(resolveIntentPriority(['BAD', null, 42]), null);
   assert.equal(resolveIntentPriority(null), null);
-  assert.deepEqual((EXPRESS_BASIC_SCHEMA as any).required, ['intent', 'matchedIntents', 'reason', 'reply', 'spamAssessment', 'inquiryTarget']);
+  assert.deepEqual((EXPRESS_BASIC_SCHEMA as any).required, ['intent', 'matchedIntents', 'reason', 'reply', 'spamAssessment']);
   assert.equal((EXPRESS_BASIC_SCHEMA as any).properties.matchedIntents.minItems, '1');
   assert.equal((EXPRESS_BASIC_SCHEMA as any).properties.matchedIntents.maxItems, '7');
   assert.deepEqual((EXPRESS_BASIC_SCHEMA as any).properties.matchedIntents.items.enum, [...INTENT_PRIORITY]);
@@ -229,14 +230,14 @@ test('each normal turn calls Gemini once; greeting is answered by a fixed rule',
   assert.ok(result.aiTrace?.steps.some((step) => step.node === 'rule_base_reply' && step.reason === 'REPLY_SOURCE_RULE_BASE'));
 });
 
-test('quote-history INQUIRY keeps Gemini history answer and does not create a current quote', async () => {
+test('quote-history INQUIRY keeps Gemini answer and does not create or replay a quote', async () => {
   clearExpressBasicSessionsForTests();
   let pricingTraceCount = 0;
   const result = await processExpressBasic(
     session('quote-history-target'),
     'Báo giá lần đầu của mình là bao nhiêu?',
     async () => ({
-      value: { ...analysis('INQUIRY', 'Lần đầu em đã báo 180.000 đồng ạ.'), inquiryTarget: 'QUOTE_HISTORY' },
+      value: analysis('INQUIRY', 'Lần đầu em đã báo 180.000 đồng ạ.'),
       detail: {},
     }),
   );

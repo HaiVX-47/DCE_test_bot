@@ -5,7 +5,6 @@ import type { PublicQuoteRecord, QuoteRecord } from './pricing/types';
 
 export const EXPRESS_BASIC_INTENTS = INTENT_PRIORITY;
 export type { ExpressBasicIntent };
-export type InquiryTarget = 'CURRENT_QUOTE' | 'QUOTE_HISTORY' | 'BUSINESS_INFO' | 'CURRENT_INFO' | 'OTHER';
 export type ExpressBasicExtractedItem = Partial<Omit<ExpressFormItem, 'dimensions'>> & {
   name: string;
   dimensions?: Partial<ExpressFormDimensions> | null;
@@ -16,7 +15,6 @@ export interface ExpressBasicAnalysis {
   reason: string;
   reply: string;
   spamAssessment: { isSpam: boolean; reason: string };
-  inquiryTarget: InquiryTarget | null;
 }
 export type ExpressSessionOwner =
   | { channel: 'WEB_TEST'; experimentId: string }
