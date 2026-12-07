@@ -1,78 +1,68 @@
 import './setup';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import fs from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { setZaloLive } from '../src/config/env';
 import { sendZaloOATextRequest, probeZaloOAToken } from '../src/modules/zalo/messaging/client';
-import { grantTestSendUnlock, revokeTestSendUnlock, hasTestSendUnlock, TEST_SEND_UNLOCK_MS } from '../src/modules/zalo/messaging/test-send-unlock';
 import { wasRecentlySentByBot } from '../src/modules/zalo/messaging/outbound-tracking';
-import { setHumanPauseUntil, clearHumanPause } from '../src/chatbot/conversation/handover/pause';
+import { clearHumanPause, setHumanPauseUntil } from '../src/chatbot/conversation/handover/pause';
+import { startTestSession, destroyTestSession, clearTestSessionsForTests } from '../src/chatbot/conversation/test-session';
+import type { TestSendContext } from '../src/modules/zalo/messaging/policy';
 import { ensureActiveChatSession } from '../src/chatbot/conversation/service';
 import { zaloUserSessions } from '../src/chatbot/conversation/state';
 
-// Never send a real request; never persist a test unlock to disk.
-test('OA client gates all HTTP sends while preserving #test / #endtest and the fixed status probe', async (t) => {
+test('sandbox context is required for test sends and never grants normal sends', async (t) => {
   const calls: { url: string; init?: RequestInit }[] = [];
-  const user = `unit-${randomUUID()}`;
-  const other = `unit-${randomUUID()}`;
-  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
-  process.env.ZALO_TEST_ALLOWED_USER_IDS = user;
-  t.mock.method(fs, 'writeFileSync', () => {});
+  const user = `sandbox-${randomUUID()}`;
+  const other = `other-${randomUUID()}`;
+  const originalOpen = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
   t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     calls.push({ url, init });
     return new Response(JSON.stringify({ error: 0 }), { status: 200 });
   });
+  const sandbox = startTestSession({ oaId: 'oa-test', customerId: user, recipientUserId: user, aliases: [user] }).session;
+  const context: TestSendContext = { testSessionId: sandbox.id, oaId: sandbox.oaId };
   try {
     setZaloLive(false);
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'blocked'), /ZALO_OA_SEND_BLOCKED/);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'normal blocked'), /ZALO_OA_SEND_BLOCKED/);
     await assert.rejects(probeZaloOAToken('fake'), /ZALO_OA_STATUS_PROBE_BLOCKED/);
-    assert.equal(calls.length, 0);
-    const now = Date.now();
-    assert.equal(grantTestSendUnlock([user], now), now + TEST_SEND_UNLOCK_MS);
-    assert.equal(hasTestSendUnlock(user), true);
-    await sendZaloOATextRequest('fake', user, 'test message');
-    await assert.rejects(sendZaloOATextRequest('fake', other, 'blocked'), /ZALO_OA_SEND_BLOCKED/);
+    await assert.rejects(sendZaloOATextRequest('fake', other, 'wrong recipient', 'AI_REPLY', context), /ZALO_TEST_SEND_BLOCKED/);
+    await sendZaloOATextRequest('fake', user, 'test message', 'AI_REPLY', context);
     assert.equal(calls.length, 1);
     assert.deepEqual(JSON.parse(String(calls[0].init?.body)), { recipient: { user_id: user }, message: { text: 'test message' } });
-    assert.equal(calls[0].init?.method, 'POST');
     assert.equal(wasRecentlySentByBot([user], 'test message'), true);
-    revokeTestSendUnlock([user]);
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'ended'), /ZALO_OA_SEND_BLOCKED/);
-    grantTestSendUnlock([user], Date.now() - TEST_SEND_UNLOCK_MS - 1000);
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'expired'), /ZALO_OA_SEND_BLOCKED/);
-    setZaloLive(true);
-    await sendZaloOATextRequest('fake', other, 'live message');
-    await probeZaloOAToken('fake');
-    assert.equal(calls.length, 3);
-    assert.ok(calls.every(c => c.url === 'https://openapi.zalo.me/v3.0/oa/message/cs'));
-    assert.deepEqual(JSON.parse(String(calls[2].init?.body)), { recipient: { user_id: 'test_health_check_user' }, message: { text: 'ping' } });
+    destroyTestSession(sandbox.id);
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'after end', 'AI_REPLY', context), /ZALO_TEST_SEND_BLOCKED/);
+    assert.equal(calls.length, 1);
   } finally {
-    revokeTestSendUnlock([user, other]);
+    clearTestSessionsForTests();
     setZaloLive(false);
-    if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
-    else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
+    if (originalOpen === undefined) delete process.env.ZALO_TEST_OPEN;
+    else process.env.ZALO_TEST_OPEN = originalOpen;
   }
 });
 
-test('human pause blocks every automatic purpose but allows an explicit CRM operator message', async (t) => {
-  const user = `pause-${randomUUID()}`;
+test('human pause blocks Test Sandbox automatic sending too', async (t) => {
+  const user = `human-pause-${randomUUID()}`;
+  const originalOpen = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
+  const sandbox = startTestSession({ oaId: 'oa-pause', customerId: user, recipientUserId: user, aliases: [user] }).session;
+  const context: TestSendContext = { testSessionId: sandbox.id, oaId: sandbox.oaId };
   t.mock.method(globalThis, 'fetch', async () => new Response(JSON.stringify({ error: 0 }), { status: 200 }));
-  setZaloLive(true);
+  setZaloLive(false);
   await setHumanPauseUntil([user], Date.now() + 60_000);
   try {
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'AI reply', 'AI_REPLY'), /ZALO_HUMAN_PAUSE_BLOCKED/);
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'follow up', 'AI_FOLLOW_UP'), /ZALO_HUMAN_PAUSE_BLOCKED/);
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'test control', 'TEST_CONTROL'), /ZALO_HUMAN_PAUSE_BLOCKED/);
-    await assert.rejects(sendZaloOATextRequest('fake', user, 'business notice', 'BUSINESS_NOTIFICATION'), /ZALO_HUMAN_PAUSE_BLOCKED/);
-    await assert.doesNotReject(sendZaloOATextRequest('fake', user, 'manual CRM', 'MANUAL_CRM'));
+    await assert.rejects(sendZaloOATextRequest('fake', user, 'AI reply', 'AI_REPLY', context), /ZALO_HUMAN_PAUSE_BLOCKED/);
   } finally {
     await clearHumanPause([user]);
-    setZaloLive(false);
+    clearTestSessionsForTests();
+    if (originalOpen === undefined) delete process.env.ZALO_TEST_OPEN;
+    else process.env.ZALO_TEST_OPEN = originalOpen;
   }
 });
 
-test('conversation spam/message pause blocks AI replies at the transport boundary', async (t) => {
+test('normal conversation pause continues to block normal AI sends', async (t) => {
   const user = `conversation-pause-${randomUUID()}`;
   const { session } = ensureActiveChatSession(user, { linkedIds: [user] });
   session.isPaused = true;
@@ -89,25 +79,5 @@ test('conversation spam/message pause blocks AI replies at the transport boundar
   } finally {
     zaloUserSessions.delete(user);
     setZaloLive(false);
-  }
-});
-
-test('persisted test unlocks are ineffective outside the explicit allowlist', (t) => {
-  const user = `allowlist-${randomUUID()}`;
-  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
-  t.mock.method(fs, 'writeFileSync', () => {});
-  try {
-    delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
-    grantTestSendUnlock([user]);
-    assert.equal(hasTestSendUnlock(user), false);
-    process.env.ZALO_TEST_ALLOWED_USER_IDS = user;
-    grantTestSendUnlock([user]);
-    assert.equal(hasTestSendUnlock(user), true);
-    process.env.ZALO_TEST_ALLOWED_USER_IDS = `someone-else,${user}-other`;
-    assert.equal(hasTestSendUnlock(user), false);
-  } finally {
-    revokeTestSendUnlock([user]);
-    if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
-    else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
   }
 });

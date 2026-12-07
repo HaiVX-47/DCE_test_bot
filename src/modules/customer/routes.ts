@@ -12,8 +12,63 @@ import { invalidateConversationGeneration } from '../../chatbot/conversation/loc
 import { getZaloSessionForCrm, isCurrentSession, withSessionLock } from '../../chatbot/express-basic/session';
 import { getDraft, getDraftVersion } from '../../chatbot/express-basic/draft';
 import { buildPublicQuoteHistory, getCurrentValidation } from '../../chatbot/express-basic/pricing/service';
+import { getTestExpressSession } from '../../chatbot/express-basic/session';
+import { getCurrentValidation as getTestValidation } from '../../chatbot/express-basic/pricing/service';
+import { listActiveTestSessions } from '../../chatbot/conversation/test-session';
 
 export const router = Router();
+
+function redactTestSecrets<T>(value: T): T {
+  if (typeof value === 'string') return value.replace(/([?&]t=)[a-f0-9]{64}(?=[&#\s]|$)/giu, '$1[REDACTED]') as T;
+  if (Array.isArray(value)) return value.map(redactTestSecrets) as T;
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactTestSecrets(item)])) as T;
+  }
+  return value;
+}
+
+router.get('/api/crm/test-sessions', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const now = Date.now();
+  return res.json(listActiveTestSessions().map((test) => ({
+    id: test.id,
+    customerId: test.customerId,
+    createdAt: test.createdAt,
+    expiresAt: test.expiresAt,
+    expiresInMs: Math.max(0, test.expiresAt - now),
+    customerMessageCount: test.customerMessageCount,
+    consecutiveSpamCount: test.consecutiveSpamCount,
+    isPaused: test.isPaused,
+    pauseReason: test.pauseReason,
+  })));
+});
+
+router.get('/api/crm/test-sessions/:testSessionId', (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const { testSessionId } = req.params;
+  const test = listActiveTestSessions().find((session) => session.id === testSessionId);
+  if (!test) return res.status(404).json({ error: 'TEST_SESSION_NOT_FOUND' });
+  const expressSession = getTestExpressSession(test.oaId, test.id);
+  return res.json(redactTestSecrets({
+    id: test.id,
+    customerId: test.customerId,
+    createdAt: test.createdAt,
+    expiresAt: test.expiresAt,
+    expiresInMs: Math.max(0, test.expiresAt - Date.now()),
+    customerMessageCount: test.customerMessageCount,
+    consecutiveSpamCount: test.consecutiveSpamCount,
+    isPaused: test.isPaused,
+    pauseReason: test.pauseReason,
+    messages: test.messages,
+    express: expressSession ? {
+      draft: expressSession.draft,
+      validation: getTestValidation(expressSession),
+      quoteHistory: buildPublicQuoteHistory(expressSession),
+      draftVersion: expressSession.draftVersion,
+      status: expressSession.status,
+    } : null,
+  }));
+});
 
 router.get('/api/crm/customers', async (req: Request, res: Response) => {
   const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';

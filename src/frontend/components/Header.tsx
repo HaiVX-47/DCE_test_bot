@@ -1,5 +1,5 @@
 import React from 'react';
-import { Package, Sparkles, RotateCcw, History, Lightbulb, MessageSquare, Users, GitBranch, Lock } from 'lucide-react';
+import { Package, Sparkles, RotateCcw, History, Lightbulb, MessageSquare, Users, GitBranch, Lock, FlaskConical } from 'lucide-react';
 
 interface HeaderProps {
   hasApiKey: boolean;
@@ -11,6 +11,7 @@ interface HeaderProps {
   onOpenZaloStatus?: () => void;
   isZaloConnected?: boolean | null;
   onOpenCrm?: () => void;
+  onOpenTestSessions?: () => void;
   onOpenDispatch?: () => void;
   isAuthRequired?: boolean;
   onOpenAdminLogin?: () => void;
@@ -26,6 +27,7 @@ export const Header: React.FC<HeaderProps> = ({
   onOpenZaloStatus,
   isZaloConnected,
   onOpenCrm,
+  onOpenTestSessions,
   onOpenDispatch,
   isAuthRequired,
   onOpenAdminLogin,
@@ -77,6 +79,12 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Users className="w-4 h-4 text-indigo-600" />
               <span className="hidden sm:inline">CRM Khách Zalo</span>
+            </button>
+          )}
+
+          {onOpenTestSessions && (
+            <button onClick={onOpenTestSessions} className="flex items-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-1.5 text-xs font-bold text-violet-700 transition-colors hover:bg-violet-100" title="Xem các phiên Zalo Test Sandbox">
+              <FlaskConical className="h-4 w-4" /><span className="hidden sm:inline">Test Sessions</span>
             </button>
           )}
 

@@ -20,7 +20,17 @@ export interface ExpressBasicAnalysis {
 }
 export type ExpressSessionOwner =
   | { channel: 'WEB_TEST'; experimentId: string }
-  | { channel: 'ZALO'; oaId: string; customerId: string; recipientUserId: string; conversationSessionId: string; canonicalCustomerId?: string; customerAliases?: string[] };
+  | {
+      channel: 'ZALO';
+      mode?: 'NORMAL' | 'TEST';
+      oaId: string;
+      customerId: string;
+      recipientUserId: string;
+      conversationSessionId: string;
+      canonicalCustomerId?: string;
+      customerAliases?: string[];
+      testExpiresAt?: number;
+    };
 export type QuoteDeliveryStatus = 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'SUPPRESSED' | 'UNKNOWN';
 export interface ExpressBasicSession {
   sessionId: string;

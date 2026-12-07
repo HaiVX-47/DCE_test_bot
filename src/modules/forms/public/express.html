@@ -25,7 +25,7 @@
         <label class="sr-only" for="pickup">Địa chỉ lấy hàng</label>
         <textarea id="pickup" name="pickup" rows="2" autocomplete="street-address" placeholder="Nhập địa chỉ hoặc link Google Maps"></textarea>
         <p class="example">Ví dụ: Số 1 Đại Cồ Việt, Hà Nội</p>
-        <p class="field-error" data-error-for="pickup" aria-live="polite"></p>
+        <p id="feedback-pickup" class="field-feedback" data-feedback-for="pickup" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
       </section>
 
       <section class="form-section" aria-labelledby="destination-heading">
@@ -33,7 +33,7 @@
         <label class="sr-only" for="destination">Địa chỉ giao hàng</label>
         <textarea id="destination" name="destination" rows="2" autocomplete="street-address" placeholder="Nhập địa chỉ hoặc link Google Maps"></textarea>
         <p class="example">Ví dụ: 123 đường Lạch Tray, Hải Phòng</p>
-        <p class="field-error" data-error-for="destination" aria-live="polite"></p>
+        <p id="feedback-destination" class="field-feedback" data-feedback-for="destination" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
       </section>
 
       <section class="form-section items-section" aria-labelledby="items-heading">
@@ -49,7 +49,7 @@
             <div class="item-field item-name-field">
               <label data-label="name">Tên hàng hóa</label>
               <input data-field="name" type="text" maxlength="200" autocomplete="off" placeholder="Ví dụ: 2 thùng sách">
-              <p class="field-error" data-suberror="name" aria-live="polite"></p>
+              <p class="field-feedback" data-subfeedback="name" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
             </div>
             <div class="item-field">
               <label data-label="weight">Cân nặng</label>
@@ -65,8 +65,7 @@
                 </select>
               </div>
               <p class="example">Nhập số dương, có thể dùng dấu phẩy thập phân; ví dụ: 2,5 kg</p>
-              <p class="field-error" data-suberror="weight" aria-live="polite"></p>
-              <p class="field-error" data-suberror="weightUnit" aria-live="polite"></p>
+              <p class="field-feedback" data-subfeedback="weight" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
             </div>
             <fieldset class="item-field dimensions-field">
               <legend>Kích thước (cm)</legend>
@@ -77,13 +76,13 @@
                 <span class="times" aria-hidden="true">×</span>
                 <label><span>Cao</span><input data-dimension="height" type="number" min="0" step="any" inputmode="decimal" placeholder="Cao"></label>
               </div>
-              <p class="field-error" data-suberror="dimensions" aria-live="polite"></p>
+              <p class="field-feedback" data-subfeedback="dimensions" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
             </fieldset>
           </article>
         </template>
         <button id="add-item" class="button button-secondary add-item" type="button">＋ Thêm hàng hóa</button>
         <p id="item-limit" class="example limit-note">Tối đa 20 mặt hàng trong bản thử nghiệm.</p>
-        <p class="field-error" data-error-for="items" aria-live="polite"></p>
+        <p id="feedback-items" class="field-feedback" data-feedback-for="items" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
       </section>
 
       <section class="form-section" aria-labelledby="time-heading">
@@ -91,14 +90,14 @@
         <label class="sr-only" for="deliveryTime">Thời gian giao nhận</label>
         <input id="deliveryTime" name="deliveryTime" type="text" maxlength="300" placeholder="Nhập thời gian mong muốn">
         <p class="example">Ví dụ: Chiều mai, khoảng 14h</p>
-        <p class="field-error" data-error-for="deliveryTime" aria-live="polite"></p>
+        <p id="feedback-deliveryTime" class="field-feedback" data-feedback-for="deliveryTime" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
       </section>
 
       <section class="form-section notes-section" aria-labelledby="notes-heading">
         <h2 id="notes-heading">Ghi chú thêm <span class="optional">(không bắt buộc)</span></h2>
         <label class="sr-only" for="notes">Ghi chú thêm</label>
         <textarea id="notes" name="notes" rows="3" maxlength="1000" placeholder="Hàng dễ vỡ, cần giao trước 17h"></textarea>
-        <p class="field-error" data-error-for="notes" aria-live="polite"></p>
+        <p id="feedback-notes" class="field-feedback" data-feedback-for="notes" aria-live="polite"><span class="field-status-icon" aria-hidden="true"></span><span class="field-feedback-text"></span></p>
       </section>
 
       <div id="form-result" class="form-result" role="status" aria-live="polite" hidden></div>

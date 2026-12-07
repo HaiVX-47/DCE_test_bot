@@ -3,17 +3,17 @@ import { tokenState } from '../state';
 import { logZaloEvent } from '../events';
 import { markBotSentMessage, markBotSentMessageId } from './outbound-tracking';
 import { refreshZaloAccessToken } from '../token-manager';
-import { canSendZaloOA, hasTestSendUnlock } from './policy';
+import { canSendZaloOA, type TestSendContext } from './policy';
 import { sendZaloOATextRequest, type ZaloSendPurpose } from './client';
 
 export async function sendZaloOAReplyWithMeta(
   userId: string,
   replyText: string,
-  purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION'
+  purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION',
+  context?: TestSendContext
 ): Promise<{ success: boolean; messageId?: string }> {
-  const testUnlocked = hasTestSendUnlock(userId);
-  if (!canSendZaloOA(userId)) { console.info(`[Zalo DRY RUN] outbound skipped user=${userId}; live_send_disabled=true`); return { success: false }; }
-  if (!liveZalo && testUnlocked) console.info(`[Zalo TEST UNLOCK] outbound allowed user=${userId}`);
+  if (!canSendZaloOA(userId, context)) { console.info(context ? '[ZALO_TEST_SEND_BLOCKED]' : `[Zalo DRY RUN] outbound skipped user=${userId}; live_send_disabled=true`); return { success: false }; }
+  if (context) console.info('[ZALO_TEST_SEND] session-scoped outbound request');
   const token = tokenState.currentZaloAccessToken || process.env.ZALO_OA_ACCESS_TOKEN || '';
   if (!token) {
     const msg = 'ZALO_OA_ACCESS_TOKEN bị trống, không thể gửi tin nhắn';
@@ -23,13 +23,13 @@ export async function sendZaloOAReplyWithMeta(
   }
 
   async function callZaloApi(authToken: string) {
-    return sendZaloOATextRequest(authToken, userId, replyText, purpose);
+    return sendZaloOATextRequest(authToken, userId, replyText, purpose, context);
   }
 
   try {
     let res = await callZaloApi(token);
     let data = await res.json();
-    console.log('[Zalo OA] Send response:', data);
+    if (!context) console.log('[Zalo OA] Send response:', data);
 
     // If token expired (error code -216 or token expired message), attempt auto-refresh and retry once
     if (data?.error === -216 || data?.error === -204 || data?.error === -205 || (typeof data?.message === 'string' && data.message.toLowerCase().includes('token'))) {
@@ -38,7 +38,7 @@ export async function sendZaloOAReplyWithMeta(
       if (newToken) {
         res = await callZaloApi(newToken);
         data = await res.json();
-        console.log('[Zalo OA] Retry response after refresh:', data);
+        if (!context) console.log('[Zalo OA] Retry response after refresh:', data);
       }
     }
 
@@ -46,10 +46,8 @@ export async function sendZaloOAReplyWithMeta(
       markBotSentMessage(userId, replyText);
       const messageId = data?.data?.message_id ? String(data.data.message_id) : undefined;
       markBotSentMessageId(userId, messageId);
-      logZaloEvent('outgoing_reply', `Đã gửi trả lời tới user ${userId}`, {
-        text: replyText.slice(0, 120),
-        zaloMsgId: messageId,
-      });
+      if (context) console.info('[ZALO_TEST_SEND] outbound confirmed');
+      else logZaloEvent('outgoing_reply', `Đã gửi trả lời tới user ${userId}`, { text: replyText.slice(0, 120), zaloMsgId: messageId });
       return { success: true, messageId };
     } else {
       logZaloEvent('error', `Lỗi khi gửi tin tới Zalo: Mã ${data?.error} - ${data?.message}`, data);
@@ -70,7 +68,7 @@ export async function sendZaloOAReplyWithMeta(
   }
 }
 
-export async function sendZaloOAReply(userId: string, replyText: string, purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION'): Promise<boolean> {
-  const result = await sendZaloOAReplyWithMeta(userId, replyText, purpose);
+export async function sendZaloOAReply(userId: string, replyText: string, purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION', context?: TestSendContext): Promise<boolean> {
+  const result = await sendZaloOAReplyWithMeta(userId, replyText, purpose, context);
   return result.success;
 }

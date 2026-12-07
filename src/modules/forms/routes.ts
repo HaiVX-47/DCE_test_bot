@@ -14,6 +14,7 @@ import { deliverFormQuoteLocked } from '../../chatbot/express-basic/delivery';
 import { getHumanPauseUntil } from '../../chatbot/conversation/handover/pause';
 import { getLinkedZaloIds } from '../zalo/messaging/outbound-tracking';
 import { findExistingConversationSession } from '../../chatbot/conversation/service';
+import { getTestSessionById, isCurrentTestSession } from '../../chatbot/conversation/test-session';
 
 export const formsRouter = Router();
 
@@ -49,6 +50,12 @@ const FORM_TOKEN = /^[a-f0-9]{64}$/u;
 async function isZaloAutomationPaused(session: NonNullable<ReturnType<typeof getSessionByFormToken>>): Promise<boolean> {
   if (session.owner.channel !== 'ZALO') return false;
   const owner = session.owner;
+  if (owner.mode === 'TEST') {
+    const test = getTestSessionById(owner.conversationSessionId);
+    if (!test || test.oaId !== owner.oaId || test.recipientUserId !== owner.recipientUserId || !isCurrentTestSession(test) || !isCurrentSession(session)) return true;
+    const until = await getHumanPauseUntil([...new Set([...test.aliases, ...test.aliases.flatMap(getLinkedZaloIds)])]);
+    return !isCurrentTestSession(test) || !isCurrentSession(session) || test.isPaused || Boolean(until && until > Date.now());
+  }
   const linkedIds = new Set([
     owner.customerId,
     owner.recipientUserId,

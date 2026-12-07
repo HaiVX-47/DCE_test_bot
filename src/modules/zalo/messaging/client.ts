@@ -1,9 +1,10 @@
 import { liveZalo } from '../../../config/env';
-import { canSendZaloOA } from './policy';
+import { canSendZaloOA, type TestSendContext } from './policy';
 import { getLinkedZaloIds } from './outbound-tracking';
 import { markBotSentMessage } from './outbound-tracking';
 import { getHumanPauseUntil } from '../../../chatbot/conversation/handover/pause';
 import { isAutomatedConversationPaused } from '../../../chatbot/conversation/service';
+import { getTestSessionById } from '../../../chatbot/conversation/test-session';
 
 export type ZaloSendPurpose = 'AI_REPLY' | 'AI_FOLLOW_UP' | 'AI_PAUSE_NOTICE' | 'TEST_CONTROL' | 'MANUAL_CRM' | 'BUSINESS_NOTIFICATION';
 async function activeHumanPause(userId: string): Promise<number | undefined> {
@@ -11,15 +12,18 @@ async function activeHumanPause(userId: string): Promise<number | undefined> {
   return pauseUntil && pauseUntil > Date.now() ? pauseUntil : undefined;
 }
 
-export async function canSendByPurpose(userId: string, purpose: ZaloSendPurpose): Promise<boolean> {
+export async function canSendByPurpose(userId: string, purpose: ZaloSendPurpose, context?: TestSendContext): Promise<boolean> {
   // MANUAL_CRM is an intentional staff action from the CRM. All other purposes
   // are automated and must be suppressed during human handover, including
   // test-control and business/booking notifications.
   if (purpose !== 'MANUAL_CRM' && await activeHumanPause(userId)) {
     return false;
   }
-  if ((purpose === 'AI_REPLY' || purpose === 'AI_FOLLOW_UP') && isAutomatedConversationPaused(getLinkedZaloIds(userId))) return false;
-  return canSendZaloOA(userId);
+  if (context) {
+    const test = getTestSessionById(context.testSessionId);
+    if (!test || (test.isPaused && purpose === 'AI_REPLY') || !['TEST_CONTROL', 'AI_REPLY', 'AI_PAUSE_NOTICE'].includes(purpose)) return false;
+  } else if ((purpose === 'AI_REPLY' || purpose === 'AI_FOLLOW_UP') && isAutomatedConversationPaused(getLinkedZaloIds(userId))) return false;
+  return canSendZaloOA(userId, context);
 }
 
 // The only HTTP transport for Zalo OA customer-service text messages.
@@ -31,7 +35,7 @@ async function postText(authToken: string, userId: string, text: string): Promis
   });
 }
 
-export async function sendZaloOATextRequest(authToken: string, userId: string, text: string, purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION'): Promise<Response> {
+export async function sendZaloOATextRequest(authToken: string, userId: string, text: string, purpose: ZaloSendPurpose = 'BUSINESS_NOTIFICATION', context?: TestSendContext): Promise<Response> {
   // Check on every request, including retries after token refresh.
   if (purpose !== 'MANUAL_CRM') {
     const pauseUntil = await activeHumanPause(userId);
@@ -40,11 +44,11 @@ export async function sendZaloOATextRequest(authToken: string, userId: string, t
       throw new Error('ZALO_HUMAN_PAUSE_BLOCKED');
     }
   }
-  if ((purpose === 'AI_REPLY' || purpose === 'AI_FOLLOW_UP') && isAutomatedConversationPaused(getLinkedZaloIds(userId))) {
+  if (!context && (purpose === 'AI_REPLY' || purpose === 'AI_FOLLOW_UP') && isAutomatedConversationPaused(getLinkedZaloIds(userId))) {
     console.info(`[CHAT_PAUSE_SEND_BLOCKED] customer=${userId} purpose=${purpose}`);
     throw new Error('ZALO_CONVERSATION_PAUSED');
   }
-  if (!canSendZaloOA(userId)) throw new Error('ZALO_OA_SEND_BLOCKED');
+  if (!await canSendByPurpose(userId, purpose, context)) throw new Error(context ? 'ZALO_TEST_SEND_BLOCKED' : 'ZALO_OA_SEND_BLOCKED');
   const response = await postText(authToken, userId, text);
   if (response.ok) {
     try {

@@ -17,6 +17,7 @@ import { OrderHistoryModal } from './components/OrderHistoryModal';
 import { SuccessOrderModal } from './components/SuccessOrderModal';
 import { ZaloStatusModal } from './components/ZaloStatusModal';
 import { CrmModal } from './components/CrmModal';
+import { TestSessionsModal } from './components/TestSessionsModal';
 import { AdminAuthModal } from './components/AdminAuthModal';
 import { DispatchMonitorModal } from './components/DispatchMonitorModal';
 import { installAdminFetchInterceptor } from './utils/auth';
@@ -86,6 +87,7 @@ export default function App() {
   const [isZaloOpen, setIsZaloOpen] = useState<boolean>(false);
   const [isZaloConnected, setIsZaloConnected] = useState<boolean | null>(null);
   const [isCrmOpen, setIsCrmOpen] = useState<boolean>(false);
+  const [isTestSessionsOpen, setIsTestSessionsOpen] = useState<boolean>(false);
   const [isDispatchOpen, setIsDispatchOpen] = useState<boolean>(false);
   const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
   const [isAuthRequired, setIsAuthRequired] = useState<boolean>(false);
@@ -402,6 +404,7 @@ export default function App() {
         onOpenZaloStatus={() => setIsZaloOpen(true)}
         isZaloConnected={isZaloConnected}
         onOpenCrm={() => setIsCrmOpen(true)}
+        onOpenTestSessions={() => setIsTestSessionsOpen(true)}
         onOpenDispatch={() => setIsDispatchOpen(true)}
         isAuthRequired={isAuthRequired}
         onOpenAdminLogin={() => setIsAuthOpen(true)}
@@ -496,6 +499,8 @@ export default function App() {
         onClose={() => setIsCrmOpen(false)}
         onLoadOrderToWaybill={handleLoadOrderFromCrm}
       />
+
+      <TestSessionsModal isOpen={isTestSessionsOpen} onClose={() => setIsTestSessionsOpen(false)} />
 
       <DispatchMonitorModal
         isOpen={isDispatchOpen}

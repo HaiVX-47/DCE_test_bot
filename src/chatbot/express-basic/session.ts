@@ -13,8 +13,15 @@ type IdempotentEntry = { createdAt: number; sessionId: string; result: ExpressBa
 const idempotency = new Map<string, Map<string, IdempotentEntry>>();
 
 type ZaloOwner = Extract<ExpressSessionOwner, { channel: 'ZALO' }>;
-const ownerKey = (owner: ZaloOwner) => JSON.stringify([owner.oaId, owner.canonicalCustomerId || owner.customerId, owner.conversationSessionId]);
-const aliasKey = (oaId: string, id: string) => JSON.stringify([oaId, id]);
+type ZaloMode = 'NORMAL' | 'TEST';
+const ownerMode = (owner: ZaloOwner): ZaloMode => owner.mode || 'NORMAL';
+const ownerKey = (owner: ZaloOwner) => JSON.stringify([owner.oaId, ownerMode(owner), owner.canonicalCustomerId || owner.customerId, owner.conversationSessionId]);
+const aliasKey = (oaId: string, id: string, mode: ZaloMode = 'NORMAL') => JSON.stringify([oaId, mode, id]);
+
+function isTestOwnerExpired(owner: ExpressSessionOwner, now = Date.now()): boolean {
+  return owner.channel === 'ZALO' && owner.mode === 'TEST' &&
+    (typeof owner.testExpiresAt !== 'number' || !Number.isFinite(owner.testExpiresAt) || owner.testExpiresAt <= now);
+}
 
 function newSession(sessionId: string, owner: ExpressSessionOwner, experimentId?: string): ExpressBasicSession {
   const now = Date.now();
@@ -54,7 +61,7 @@ function deleteSession(sessionId: string): void {
 }
 
 export function isCurrentSession(session: ExpressBasicSession): boolean {
-  return sessions.get(session.sessionId) === session;
+  return sessions.get(session.sessionId) === session && !isTestOwnerExpired(session.owner);
 }
 
 function withRawLock<T>(key: string, operation: () => Promise<T> | T): Promise<T> {
@@ -79,6 +86,7 @@ export function invalidateFormToken(session: ExpressBasicSession, options: { reg
 
 export function pruneExpiredSessions(now = Date.now()): void {
   for (const [id, session] of sessions) {
+    if (isTestOwnerExpired(session.owner, now)) { deleteSession(id); continue; }
     if (now - session.updatedAt > SESSION_TTL_MS && !locks.has(id)) deleteSession(id);
   }
   for (const [sessionId, entries] of idempotency) {
@@ -107,11 +115,20 @@ export function getZaloSessionForCrm(customerId: string, conversationSessionId: 
   pruneExpiredSessions();
   if (!customerId.trim() || !conversationSessionId.trim()) return undefined;
   const matches = [...sessions.values()].filter((session) => {
-    if (session.owner.channel !== 'ZALO' || session.owner.conversationSessionId !== conversationSessionId) return false;
+    if (session.owner.channel !== 'ZALO' || ownerMode(session.owner) !== 'NORMAL' || session.owner.conversationSessionId !== conversationSessionId) return false;
     const owner = session.owner;
     const customerIds = [owner.customerId, owner.canonicalCustomerId, owner.recipientUserId, ...(owner.customerAliases || [])];
     return customerIds.includes(customerId);
   });
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Read-only lookup for one isolated sandbox; does not resolve or create NORMAL sessions. */
+export function getTestExpressSession(oaId: string, testSessionId: string): ExpressBasicSession | undefined {
+  pruneExpiredSessions();
+  const matches = [...sessions.values()].filter((session) => session.owner.channel === 'ZALO' &&
+    session.owner.mode === 'TEST' && session.owner.oaId === oaId &&
+    session.owner.conversationSessionId === testSessionId && isCurrentSession(session));
   return matches.length === 1 ? matches[0] : undefined;
 }
 
@@ -132,13 +149,15 @@ export function getOrCreateZaloSession(
   linkedCustomerIds: string[] = [],
 ): { session: ExpressBasicSession; isNewSession: boolean } {
   pruneExpiredSessions();
+  const mode = ownerMode(owner);
+  if (mode === 'TEST' && isTestOwnerExpired(owner)) throw new Error('TEST_SESSION_EXPIRED');
   const aliases = Array.from(new Set([owner.customerId, owner.recipientUserId, ...linkedCustomerIds]
     .map((id) => String(id || '').trim())
     .filter((id) => id && id !== owner.oaId)));
   const canonicalCustomerId = aliases.slice().sort()[0] || owner.customerId;
   const canonicalOwner: ZaloOwner = { ...owner, customerId: canonicalCustomerId, canonicalCustomerId, customerAliases: aliases };
   const key = ownerKey(canonicalOwner);
-  const aliasSessionIds = new Set(aliases.map((id) => zaloAliasSessions.get(aliasKey(owner.oaId, id))).filter((id): id is string => Boolean(id)));
+  const aliasSessionIds = new Set(aliases.map((id) => zaloAliasSessions.get(aliasKey(owner.oaId, id, mode))).filter((id): id is string => Boolean(id)));
   if (aliasSessionIds.size > 1) {
     console.error('EXPRESS_SESSION_OWNER_CONFLICT');
     throw new Error('EXPRESS_SESSION_OWNER_CONFLICT');
@@ -169,7 +188,7 @@ export function getOrCreateZaloSession(
     }
     existing.updatedAt = Date.now();
     for (const id of aliases) {
-      if (id) zaloAliasSessions.set(aliasKey(owner.oaId, id), existing.sessionId);
+      if (id) zaloAliasSessions.set(aliasKey(owner.oaId, id, mode), existing.sessionId);
     }
     return { session: existing, isNewSession: false };
   }
@@ -178,7 +197,7 @@ export function getOrCreateZaloSession(
   // conversationSessionId is authoritative; remove that stale draft/token.
   for (const id of aliases) {
     if (!id) continue;
-    const previousId = zaloAliasSessions.get(aliasKey(owner.oaId, id));
+    const previousId = zaloAliasSessions.get(aliasKey(owner.oaId, id, mode));
     if (previousId && previousId !== existingId) deleteSession(previousId);
   }
 
@@ -186,7 +205,7 @@ export function getOrCreateZaloSession(
   sessions.set(session.sessionId, session);
   zaloOwnerSessions.set(key, session.sessionId);
   for (const id of aliases) {
-    if (id) zaloAliasSessions.set(aliasKey(owner.oaId, id), session.sessionId);
+    if (id) zaloAliasSessions.set(aliasKey(owner.oaId, id, mode), session.sessionId);
   }
   return { session, isNewSession: true };
 }
@@ -236,7 +255,7 @@ export function replaceClosedSessionWithNewOrder(target: ExpressBasicSession, wo
   } else {
     zaloOwnerSessions.set(ownerKey(replacement.owner), replacement.sessionId);
     for (const alias of replacement.owner.customerAliases || [replacement.owner.customerId, replacement.owner.recipientUserId]) {
-      if (alias) zaloAliasSessions.set(aliasKey(replacement.owner.oaId, alias), replacement.sessionId);
+      if (alias) zaloAliasSessions.set(aliasKey(replacement.owner.oaId, alias, ownerMode(replacement.owner)), replacement.sessionId);
     }
   }
   if (replacement.formToken && replacement.status === 'ACTIVE') tokenOwners.set(replacement.formToken, replacement.sessionId);
@@ -298,10 +317,21 @@ export function getExperimentIdempotentResult(experimentId: string, messageId: s
 }
 
 export function storeIdempotentResult(sessionId: string, messageId: string, result: ExpressBasicResponse): void {
-  const resolvedId = resolveSessionId(sessionId) || sessionId;
+  const resolvedId = resolveSessionId(sessionId);
+  if (!resolvedId) return;
   const entries = idempotency.get(resolvedId) || new Map<string, IdempotentEntry>();
   entries.set(messageId, { createdAt: Date.now(), sessionId: resolvedId, result: structuredClone(result) });
   idempotency.set(resolvedId, entries);
+}
+
+/** Removes only Express Basic sessions owned by one isolated Zalo test sandbox. */
+export function removeTestExpressSessions(oaId: string, testSessionId: string): void {
+  for (const [id, session] of sessions) {
+    const owner = session.owner;
+    if (owner.channel === 'ZALO' && owner.mode === 'TEST' && owner.oaId === oaId && owner.conversationSessionId === testSessionId) {
+      deleteSession(id);
+    }
+  }
 }
 
 export function storeExperimentIdempotentResult(experimentId: string, messageId: string, result: ExpressBasicResponse): void {

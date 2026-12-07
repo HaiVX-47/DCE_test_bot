@@ -1,4 +1,4 @@
-import { sendTestStarted, sendTestEnded, sendSessionLimitNotice, sendPauseNotice, sendChatbotReply } from '../../modules/zalo/messaging/notifications/chatbot';
+import { sendSessionLimitNotice, sendPauseNotice, sendChatbotReply } from '../../modules/zalo/messaging/notifications/chatbot';
 import { supplierState } from '../../modules/supplier/state';
 import { getLinkedZaloIds, linkZaloIds, wasRecentlySentByBot } from '../../modules/zalo/messaging/outbound-tracking';
 import { classifyZaloEvent, normalizeZaloId } from '../../modules/zalo/event-classifier';
@@ -9,7 +9,6 @@ import { inMemoryCustomers } from '../../modules/customer/state';
 import { ensureActiveChatSession, findExistingConversationSession, saveSessionsCache } from './service';
 import { handlePartnerZaloMessage } from './orchestrator';
 import { logZaloEvent } from '../../modules/zalo/events';
-import { grantTestSendUnlock, hasTestSendUnlock, isTestUserAllowed, revokeTestSendUnlock, TEST_SEND_UNLOCK_MS } from '../../modules/zalo/messaging/test-send-unlock';
 import { recordCrmInteraction } from '../../modules/customer/service';
 import { randomUUID } from 'node:crypto';
 import { applySpamAssessment, ensureConversationControl, getPauseReason, MAX_CONSECUTIVE_SPAM, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, recordCustomerMessage, withKeyedSerialLock } from './control';
@@ -18,6 +17,7 @@ import { processExpressBasic } from '../express-basic/service';
 import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, replaceClosedSessionWithNewOrder, resetZaloSession, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { expressDraftToCrmInfo } from '../express-basic/crm-adapter';
+import { routeTestMessage } from './test-controller';
 
 const processedInboundZaloMessages = new Map<string, number>();
 const INBOUND_ZALO_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -90,6 +90,30 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       return;
     }
 
+    // Test commands and active sandbox messages are routed before any NORMAL
+    // 24-hour session, CRM, or alias-linking state is read or mutated.
+    const trimmed = userText.trim();
+    const testCommand = trimmed.toLowerCase();
+    const oaId = normalizeZaloId(payload?.oa_id) || normalizeZaloId(recipient?.id);
+    const authenticatedAliases = [...new Set([
+      normalizeZaloId(user_id_by_app),
+      normalizeZaloId(sender?.id),
+    ].filter(Boolean))];
+    if (testCommand === '#test' || testCommand === '#endtest') {
+      if (!auth.authenticated || !oaId || !authenticatedAliases.length) return;
+    }
+    if (auth.authenticated && oaId && authenticatedAliases.length) {
+      const testHandled = await routeTestMessage({
+        oaId,
+        customerId: userId,
+        recipientUserId: normalizeZaloId(sender?.id) || userId,
+        aliases: authenticatedAliases,
+        text: userText,
+        messageId: String(message?.msg_id || '').trim(),
+      });
+      if (testHandled) return;
+    }
+
     // For an inbound customer message, recipient.id is the shared OA identity, not another ID for the customer.
     // Linking it would make every customer appear aliased to a linked Ops/supplier account.
     linkZaloIds(user_id_by_app, sender?.id);
@@ -119,7 +143,6 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
     console.log(`[Zalo OA] Incoming message from user ${userId}; event=${event_name || 'unknown'}`);
     try {
       const trimmed = userText.trim();
-      const testCommand = trimmed.toLocaleLowerCase('en-US');
       const now = Date.now();
       const messageId = String(message?.msg_id || '').trim();
       const { session } = ensureActiveChatSession(userId, { linkedIds: allLinkedIds, initialInfo: {} });
@@ -149,7 +172,6 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
           session.processedCustomerMessageIds.push(messageId);
           if (session.processedCustomerMessageIds.length > 200) session.processedCustomerMessageIds.splice(0, session.processedCustomerMessageIds.length - 200);
         }
-        if (testCommand === '#endtest') revokeTestSendUnlock(allLinkedIds);
         session.lastActive = now;
         session.lastCustomerMessageAt = now;
         session.idleFollowUpSent = true;
@@ -172,32 +194,10 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
         await clearExpiredHumanPauseForIds(allLinkedIds, now);
       }
 
-      // #test grants this Zalo user a 30-minute exception to the global outbound
-      // switch. Incoming webhooks remain enabled, and their messages use the
-      // normal customer conversation pipeline.
-      if (testCommand === '#test') {
-        if (!isTestUserAllowed(allLinkedIds)) {
-          console.warn('[ZALO_TEST_UNLOCK_DENIED]');
-          return;
-        }
-        const expiresAt = grantTestSendUnlock(allLinkedIds);
-        await sendTestStarted(userId, 'Đã mở quyền trò chuyện thử nghiệm trong 30 phút. Tin nhắn của anh/chị sẽ được xử lý như hội thoại khách hàng bình thường.');
-        console.info(`[Zalo Test Unlock] Started user=${userId}; expires_at=${new Date(expiresAt).toISOString()}; window_ms=${TEST_SEND_UNLOCK_MS}`);
-        return;
-      }
-
-      if (testCommand === '#endtest') {
-        revokeTestSendUnlock(allLinkedIds);
-        await sendTestEnded(userId, 'Đã kết thúc quyền trò chuyện thử nghiệm.');
-        console.info(`[Zalo Test Unlock] Ended user=${userId}`);
-        return;
-      }
-
-      const testUnlocked = allLinkedIds.some((id) => hasTestSendUnlock(id));
-      if (!testUnlocked && await handleSupplierCommand(userId, trimmed)) return;
+      if (await handleSupplierCommand(userId, trimmed)) return;
 
       // 2. ĐỐI TÁC ĐIỀU PHỐI (DCE OPS CẤP 1 HOẶC CSĐT CẤP 2) PHẢN HỒI BÁO GIÁ / HỎI LẠI / TỪ CHỐI / SĐT TÀI XẾ
-      const partnerResult = testUnlocked ? { handled: false } : await handlePartnerZaloMessage({
+      const partnerResult = await handlePartnerZaloMessage({
         userIds: allLinkedIds,
         primaryUserId: userId,
         messageText: trimmed,
@@ -215,7 +215,7 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
           .map((id) => String(id || '').trim())
           .filter(Boolean)
       );
-      if (!testUnlocked && allLinkedIds.some((id) => configuredStaffIds.has(id))) {
+      if (allLinkedIds.some((id) => configuredStaffIds.has(id))) {
         console.info(`[Staff Message] Ignored unmatched message from linked Ops/Supplier account ${userId}`);
         return;
       }

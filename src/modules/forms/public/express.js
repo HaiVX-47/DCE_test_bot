@@ -12,6 +12,7 @@
   const dirty = new Set();
   const editRevision = new Map();
   const locallyRemoved = new Set();
+  const fieldStatuses = new Map();
   let serverDraft = null;
   let version = 0;
   let itemSequence = 0;
@@ -20,9 +21,137 @@
   let revisionSequence = 0;
 
   const topFields = ['pickup', 'destination', 'deliveryTime', 'notes'];
+  const statusPresentation = {
+    neutral: { icon: '', className: 'neutral', message: '' },
+    dirty: { icon: '●', className: 'dirty', message: 'Chưa lưu thay đổi.' },
+    pending: { icon: '…', className: 'pending', message: 'Đang lưu và xác thực…' },
+    accepted: { icon: '✓', className: 'accepted', message: 'Đã lưu.' },
+    rejected: { icon: '✕', className: 'rejected', message: 'Cần kiểm tra lại.' },
+  };
+  function fieldParts(fieldKey) {
+    if (topFields.includes(fieldKey)) return { key: fieldKey, controls: [document.getElementById(fieldKey)], feedback: form.querySelector(`[data-feedback-for="${CSS.escape(fieldKey)}"]`) };
+    if (fieldKey === 'items') return { key: fieldKey, controls: [], feedback: form.querySelector('[data-feedback-for="items"]') };
+    const match = /^items\[([^\]]+)\]\.([a-zA-Z.]+)$/u.exec(fieldKey);
+    if (!match) return null;
+    const [, itemId, rawPart] = match;
+    const part = rawPart === 'weightUnit' || rawPart === 'weightKg' ? 'weight'
+      : rawPart.startsWith('dimensions') ? 'dimensions' : rawPart;
+    const card = [...itemsList.querySelectorAll('.item-card')].find((node) => node.dataset.itemId === itemId);
+    if (!card) return { key: `items[${itemId}].${part}`, controls: [], feedback: null };
+    const controls = part === 'weight'
+      ? [...card.querySelectorAll('[data-field="weight"], [data-field="weightUnit"]')]
+      : part === 'dimensions'
+        ? [...card.querySelectorAll('[data-dimension]')]
+        : [card.querySelector(`[data-field="${CSS.escape(part)}"]`)].filter(Boolean);
+    const feedback = card.querySelector(`[data-subfeedback="${CSS.escape(part)}"]`);
+    if (feedback && !feedback.id) feedback.id = `feedback-${itemId}-${part}`;
+    return { key: `items[${itemId}].${part}`, controls, feedback };
+  }
+  function setFieldStatus(fieldKey, state, message) {
+    const parts = fieldParts(fieldKey);
+    if (!parts) return;
+    const presentation = statusPresentation[state] || statusPresentation.neutral;
+    const detail = message || presentation.message;
+    fieldStatuses.set(parts.key, { state, message: detail });
+    for (const control of parts.controls) {
+      control.classList.remove('field-neutral', 'field-dirty', 'field-pending', 'field-accepted', 'field-rejected');
+      if (state !== 'neutral') control.classList.add(`field-${state}`);
+      if (state === 'rejected') control.setAttribute('aria-invalid', 'true');
+      else control.removeAttribute('aria-invalid');
+      if (parts.feedback?.id && detail) control.setAttribute('aria-describedby', parts.feedback.id);
+      else control.removeAttribute('aria-describedby');
+    }
+    if (parts.feedback) {
+      parts.feedback.className = `field-feedback ${presentation.className}${detail ? ' is-visible' : ''}`;
+      const icon = parts.feedback.querySelector('.field-status-icon');
+      const text = parts.feedback.querySelector('.field-feedback-text');
+      if (icon) icon.textContent = presentation.icon;
+      if (text) text.textContent = detail;
+    }
+  }
+  function canonicalFieldKey(rawField, itemIds = []) {
+    if (topFields.includes(rawField)) return rawField;
+    if (rawField === 'items' || rawField === 'form') return 'items';
+    const match = /^items\[([^\]]+)\](?:\.(.*))?$/u.exec(String(rawField || ''));
+    if (!match) return null;
+    let itemId = match[1];
+    if (/^\d+$/u.test(itemId)) itemId = itemIds[Number(itemId)] || itemId;
+    const rawPart = match[2] || 'name';
+    if (rawPart === 'removed' || rawPart === 'created' || rawPart === 'id') return null;
+    const part = rawPart === 'weightUnit' || rawPart === 'weightKg' || rawPart === 'weight'
+      ? 'weight' : rawPart.startsWith('dimensions') ? 'dimensions' : rawPart.split('.')[0];
+    if (!['name', 'weight', 'dimensions'].includes(part)) return 'items';
+    return `items[${itemId}].${part}`;
+  }
+  function validationAcceptedKeys(validation, itemIds = []) {
+    const accepted = validation?.accepted;
+    if (!accepted || typeof accepted !== 'object' || Array.isArray(accepted)) return new Set();
+    const keys = new Set();
+    for (const [rawField, value] of Object.entries(accepted)) {
+      const field = canonicalFieldKey(rawField, itemIds);
+      if (!field || field === 'items') continue;
+      if (field === 'notes' && typeof value === 'string' && !value.trim()) continue;
+      keys.add(field);
+    }
+    return keys;
+  }
+  function issueFieldKey(issue, itemIds = []) {
+    return canonicalFieldKey(issue?.field, itemIds);
+  }
+  function markPending(fields) {
+    const previous = new Map();
+    for (const key of fields) {
+      previous.set(key, fieldStatuses.get(key) || { state: 'dirty', message: statusPresentation.dirty.message });
+      setFieldStatus(key, 'pending');
+    }
+    return previous;
+  }
+  function restorePending(fields, previous, submittedRevisions = null) {
+    for (const key of fields) {
+      if (submittedRevisions && editRevision.get(key) !== submittedRevisions.get(key)) continue;
+      const prior = previous.get(key);
+      const state = submittedRevisions ? 'dirty' : prior?.state || 'neutral';
+      setFieldStatus(key, state, state === 'dirty' ? statusPresentation.dirty.message : prior?.message);
+    }
+  }
+  function setPendingFieldsFromPatch(patch) {
+    const fields = new Set();
+    for (const field of topFields) if (Object.hasOwn(patch, field)) fields.add(field);
+    for (const item of patch.items || []) {
+      if (Object.hasOwn(item, 'name')) fields.add(`items[${item.id}].name`);
+      if (Object.hasOwn(item, 'weight') || Object.hasOwn(item, 'weightUnit')) fields.add(`items[${item.id}].weight`);
+      if (Object.hasOwn(item, 'dimensions')) fields.add(`items[${item.id}].dimensions`);
+    }
+    return fields;
+  }
+  function applyValidationState(validation, itemIds = [], options = {}) {
+    const rejected = Array.isArray(validation?.rejected) ? validation.rejected : [];
+    const rejectedByField = new Map();
+    for (const issue of rejected) {
+      const field = issueFieldKey(issue, itemIds);
+      if (field) rejectedByField.set(field, issue.message);
+    }
+    const accepted = validationAcceptedKeys(validation, itemIds);
+    if (options.clearStale) {
+      for (const [fieldKey, previous] of fieldStatuses) {
+        if (dirty.has(fieldKey) || previous.state === 'pending') continue;
+        if (!accepted.has(fieldKey) && !rejectedByField.has(fieldKey)) setFieldStatus(fieldKey, 'neutral');
+      }
+    }
+    for (const [fieldKey, message] of rejectedByField) {
+      if ((dirty.has(fieldKey) && !(options.canApply && options.canApply(fieldKey))) || (options.canApply && !options.canApply(fieldKey))) continue;
+      setFieldStatus(fieldKey, 'rejected', message);
+    }
+    for (const fieldKey of accepted) {
+      if (rejectedByField.has(fieldKey) || (dirty.has(fieldKey) && !(options.canApply && options.canApply(fieldKey))) || (options.canApply && !options.canApply(fieldKey))) continue;
+      setFieldStatus(fieldKey, 'accepted', 'Đã lưu và hợp lệ.');
+    }
+    return { accepted, rejectedByField };
+  }
   function markDirty(key) {
     dirty.add(key);
     editRevision.set(key, ++revisionSequence);
+    setFieldStatus(key, 'dirty');
   }
   function newItemId() {
     if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') return globalThis.crypto.randomUUID();
@@ -35,6 +164,8 @@
       box = document.createElement('div');
       box.id = 'form-sync-status';
       box.className = 'form-result';
+      box.setAttribute('role', 'status');
+      box.setAttribute('aria-live', 'polite');
       form.prepend(box);
     }
     box.textContent = message;
@@ -64,7 +195,6 @@
     card.querySelector('[data-action="remove"]').addEventListener('click', () => removeCargoItem(id));
     card.querySelectorAll('[data-field], [data-dimension]').forEach((input) => {
       const markFieldDirty = () => {
-        if (!token) return;
         const key = input.dataset.field;
         markDirty(key === 'weight' || key === 'weightUnit' ? `items[${id}].weight` : key ? `items[${id}].${key}` : `items[${id}].dimensions`);
       };
@@ -143,31 +273,27 @@
     };
   }
   function clearValidationErrors() {
-    form.querySelectorAll('.field-error').forEach((element) => { element.textContent = ''; element.classList.remove('is-visible'); });
-    form.querySelectorAll('.has-error').forEach((element) => element.classList.remove('has-error'));
+    if (!resultBox.classList.contains('error')) return;
     resultBox.textContent = '';
     resultBox.hidden = true;
     resultBox.className = 'form-result';
   }
-  function showFieldError(element, message) { if (element) { element.textContent = message; element.classList.add('is-visible'); } }
-  function displayValidationErrors(errors) {
+  function displayValidationErrors(errors, itemIds = [], canApply = () => true) {
     let firstError = null;
-    errors.forEach((issue) => {
-      let target = null;
-      const itemMatch = /^items\[(\d+|[a-zA-Z0-9_-]+)\](?:\.(name|weight|weightUnit|dimensions))?$/u.exec(issue.field);
-      if (itemMatch) {
-        const card = /^\d+$/u.test(itemMatch[1])
-          ? itemsList.querySelectorAll('.item-card')[Number(itemMatch[1])]
-          : [...itemsList.querySelectorAll('.item-card')].find((node) => node.dataset.itemId === itemMatch[1]);
-        if (card) { target = card.querySelector(`[data-suberror="${itemMatch[2] || 'name'}"]`); card.classList.add('has-error'); }
-      } else {
-        target = form.querySelector(`[data-error-for="${CSS.escape(issue.field)}"]`);
-        document.getElementById(issue.field)?.classList.add('has-error');
-      }
-      if (target) { showFieldError(target, issue.message); if (!firstError) firstError = target; }
-      else showFieldError(form.querySelector('[data-error-for="items"]'), issue.message);
-    });
-    if (firstError) { firstError.scrollIntoView({ behavior: 'smooth', block: 'center' }); firstError.closest('.form-section')?.querySelector('input, textarea, select')?.focus({ preventScroll: true }); }
+    for (const issue of errors || []) {
+      const key = issueFieldKey(issue, itemIds);
+      const resolvedKey = key || 'items';
+      if (!canApply(resolvedKey)) continue;
+      setFieldStatus(resolvedKey, 'rejected', issue.message || statusPresentation.rejected.message);
+      if (!firstError && resolvedKey !== 'items') firstError = fieldParts(resolvedKey)?.feedback;
+      if (resolvedKey === 'items' && !firstError) firstError = fieldParts('items')?.feedback;
+    }
+    if (firstError) {
+      firstError.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const key = firstError.dataset.feedbackFor ? firstError.dataset.feedbackFor : null;
+      const controls = key ? [document.getElementById(key)] : [...itemsList.querySelectorAll('.item-card')].flatMap((card) => [...card.querySelectorAll('input, textarea, select')]);
+      controls.find(Boolean)?.focus({ preventScroll: true });
+    }
   }
   function showSuccess(message) { resultBox.textContent = message; resultBox.classList.add('success'); resultBox.hidden = false; resultBox.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
   function showError(message) { resultBox.textContent = message; resultBox.classList.add('error'); resultBox.hidden = false; resultBox.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
@@ -175,6 +301,16 @@
     if (!quote || !Number.isInteger(quote.quoteVersion) || quote.quoteVersion <= lastDisplayedQuoteVersion || typeof quote.reply !== 'string' || !quote.reply) return;
     lastDisplayedQuoteVersion = quote.quoteVersion;
     showSuccess(quote.reply);
+  }
+  function fieldsForCompleteValidation(data) {
+    const fields = new Set(['pickup', 'destination', 'deliveryTime']);
+    if (data.notes) fields.add('notes');
+    for (const item of data.items || []) {
+      fields.add(`items[${item.id}].name`);
+      fields.add(`items[${item.id}].weight`);
+      fields.add(`items[${item.id}].dimensions`);
+    }
+    return fields;
   }
   function writeItem(card, item) {
     if (!dirty.has(`items[${item.id}].name`)) card.querySelector('[data-field="name"]').value = item.name || '';
@@ -268,10 +404,10 @@
     const response = await fetch(`/api/forms/express/session/${encodeURIComponent(token)}`, { cache: 'no-store' });
     const result = await response.json().catch(() => ({}));
     if (!response.ok || result.status !== 'ACTIVE') throw new Error(result.error || 'FORM_SESSION_EXPIRED');
-    applyServerDraft(result.draft, result.version, initial);
-    if (initial && Array.isArray(result.validation?.rejected)) displayValidationErrors(result.validation.rejected);
+    const applied = applyServerDraft(result.draft, result.version, initial);
+    if (applied) applyValidationState(result.validation, (result.draft?.items || []).map((item) => item.id), { clearStale: true });
     if (Array.isArray(result.quoteHistory)) showLinkedQuote(result.quoteHistory.at(-1));
-    return result;
+    return { ...result, applied };
   }
   async function pollLinkedDraft() {
     if (!token || closed || document.visibilityState !== 'visible') return;
@@ -290,28 +426,103 @@
       return;
     }
     const submittedRevisions = snapshotDirtyRevisions();
-    const response = await fetch(`/api/forms/express/session/${encodeURIComponent(token)}`, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version, patch }),
-    });
-    const result = await response.json().catch(() => ({}));
+    const submittedFields = setPendingFieldsFromPatch(patch);
+    const previousStatuses = markPending(submittedFields);
+    let response;
+    let result;
+    try {
+      response = await fetch(`/api/forms/express/session/${encodeURIComponent(token)}`, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version, patch }),
+      });
+      result = await response.json().catch(() => ({}));
+    } catch {
+      restorePending(submittedFields, previousStatuses, submittedRevisions);
+      status('Chưa thể xác nhận kết quả lưu do lỗi kết nối. Nội dung của bạn vẫn được giữ lại; vui lòng thử lại.', 'error');
+      return;
+    }
     if (response.status === 409) {
       applyServerDraft(result.draft, result.version, false);
+      restorePending(submittedFields, previousStatuses, submittedRevisions);
       status('Draft đã được cập nhật ở phiên chat. Nội dung bạn đang sửa được giữ lại; hãy kiểm tra và nhấn lưu lại.', 'error');
       return;
     }
-    if (response.status === 410) { closed = true; submitButton.disabled = true; showError('Liên kết form đã hết hạn hoặc phiên chat đã kết thúc.'); return; }
-    if (!response.ok) throw new Error('FORM_PATCH_FAILED');
+    if (response.status === 410) {
+      restorePending(submittedFields, previousStatuses, submittedRevisions);
+      closed = true;
+      submitButton.disabled = true;
+      showError('Liên kết form đã hết hạn hoặc phiên chat đã kết thúc.');
+      return;
+    }
+    if (!response.ok) {
+      restorePending(submittedFields, previousStatuses, submittedRevisions);
+      throw new Error('FORM_PATCH_FAILED');
+    }
     const applied = applyServerDraft(result.draft, result.version, false);
-    const latestDraft = applied ? result.draft : serverDraft;
-    const latestVersion = applied ? result.version : version;
-    clearAcceptedDirty(result.acceptedFields, submittedRevisions);
-    if (latestDraft) applyServerDraft(latestDraft, latestVersion, false);
+    if (!applied) {
+      restorePending(submittedFields, previousStatuses, submittedRevisions);
+      status('Phiên chat đã có dữ liệu mới hơn. Nội dung bạn đang sửa vẫn được giữ lại; hãy kiểm tra rồi lưu lại.', 'error');
+      return;
+    }
+    const patchItemIds = (patch.items || []).map((item) => item.id);
+    const serverItemIds = (result.draft?.items || []).map((item) => item.id);
+    const rejected = new Map();
+    for (const issue of result.rejected || []) {
+      const key = issueFieldKey(issue, patchItemIds);
+      if (key) rejected.set(key, issue.message);
+    }
+    for (const issue of result.validation?.rejected || []) {
+      const key = issueFieldKey(issue, serverItemIds);
+      if (key) rejected.set(key, issue.message);
+    }
+    const unchanged = (key) => editRevision.get(key) === submittedRevisions.get(key);
+    const acceptedOnSave = new Set((result.acceptedFields || [])
+      .map((field) => canonicalFieldKey(field, patchItemIds))
+      .filter((field) => field && !rejected.has(field)));
+    const acceptedForValidation = validationAcceptedKeys(result.validation, serverItemIds);
+    const safeAcceptedFields = (result.acceptedFields || []).filter((field) => {
+      const key = canonicalFieldKey(field, patchItemIds);
+      return !key || !rejected.has(key);
+    });
+    clearAcceptedDirty(safeAcceptedFields, submittedRevisions);
+    applyServerDraft(result.draft, result.version, false);
+    applyValidationState(result.validation, serverItemIds, { clearStale: true, canApply: unchanged });
+    displayValidationErrors(result.rejected || [], patchItemIds, unchanged);
+    displayValidationErrors(result.validation?.rejected || [], serverItemIds, unchanged);
+    for (const fieldKey of submittedFields) {
+      if (!unchanged(fieldKey)) continue;
+      if (rejected.has(fieldKey)) {
+        setFieldStatus(fieldKey, 'rejected', rejected.get(fieldKey));
+      } else if (acceptedOnSave.has(fieldKey)) {
+        setFieldStatus(fieldKey, 'accepted', acceptedForValidation.has(fieldKey)
+          ? 'Đã lưu và hợp lệ.'
+          : 'Đã lưu dữ liệu; chưa có xác nhận hợp lệ cho trường này.');
+      } else if (dirty.has(fieldKey)) {
+        setFieldStatus(fieldKey, 'dirty');
+      } else {
+        setFieldStatus(fieldKey, 'neutral');
+      }
+    }
     showLinkedQuote(result.quote);
     if (!result.quote && Array.isArray(result.quoteHistory)) showLinkedQuote(result.quoteHistory.at(-1));
-    if (Array.isArray(result.rejected) && result.rejected.length) {
-      displayValidationErrors(result.rejected);
-      status('Một số trường chưa được lưu. Hãy sửa các mục được đánh dấu rồi gửi lại.', 'error');
-    } else showSuccess('Đã lưu thông tin vào phiên chat. Bạn có thể quay lại cửa sổ chat để tiếp tục.');
+    const savedCount = [...submittedFields].filter((field) => acceptedOnSave.has(field) && !rejected.has(field) && unchanged(field)).length;
+    const rejectedCount = rejected.size;
+    if (result.validation?.status === 'VALID' && rejectedCount === 0) {
+      let summary = 'Thông tin vận chuyển đã đầy đủ và hợp lệ.';
+      if (result.quote?.status === 'SUCCESS') {
+        summary += result.quoteDelivery === 'SENT'
+          ? ' Báo giá đã được gửi qua Zalo.'
+          : result.quoteDelivery === 'WEB_POLLING'
+            ? ' Backend đã tạo báo giá; báo giá sẽ hiển thị trong form.'
+            : ' Backend đã tạo báo giá; trạng thái gửi qua Zalo chưa được xác nhận.';
+      }
+      status(summary, 'success');
+    } else {
+      const savedMessage = `Đã lưu thành công ${savedCount} trường.`;
+      const rejectedMessage = rejectedCount
+        ? ` ${rejectedCount} trường cần chỉnh sửa theo hướng dẫn bên dưới.`
+        : ' Vẫn còn thông tin cần bổ sung hoặc xác thực.';
+      status(savedMessage + rejectedMessage, rejectedCount ? 'error' : 'success');
+    }
   }
   async function submitForm(event) {
     event.preventDefault();
@@ -321,19 +532,61 @@
     submitButton.textContent = token ? 'Đang đồng bộ...' : 'Đang kiểm tra...';
     try {
       if (token) { await submitLinkedForm(); return; }
-      const response = await fetch('/api/forms/express/validate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(collectFormData()) });
-      const result = await response.json();
-      if (response.ok && result.status === 'VALID') { showSuccess('Thông tin đã được kiểm tra hợp lệ. Đây là bản thử nghiệm, chưa tạo đơn hàng.'); return; }
-      if (response.status === 422 && Array.isArray(result.rejected)) { displayValidationErrors(result.rejected); return; }
-      if (response.status === 413) { showError('Dữ liệu gửi lên quá lớn. Vui lòng rút gọn nội dung rồi thử lại.'); return; }
-      throw new Error('FORM_REQUEST_FAILED');
-    } catch { showError('Không thể lưu hoặc kiểm tra thông tin. Vui lòng thử lại.'); }
+      const data = collectFormData();
+      const itemIds = data.items.map((item) => item.id);
+      const pendingFields = fieldsForCompleteValidation(data);
+      const previousStatuses = markPending(pendingFields);
+      const submittedRevisions = snapshotDirtyRevisions();
+      const unchanged = (key) => editRevision.get(key) === submittedRevisions.get(key);
+      let response;
+      let result;
+      try {
+        response = await fetch('/api/forms/express/validate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(data),
+        });
+        result = await response.json().catch(() => ({}));
+      } catch {
+        restorePending(pendingFields, previousStatuses);
+        showError('Chưa thể xác nhận kết quả do lỗi kết nối. Dữ liệu vẫn còn trên form; vui lòng thử lại.');
+        return;
+      }
+      if (response.status === 413) {
+        restorePending(pendingFields, previousStatuses);
+        showError('Dữ liệu gửi lên quá lớn. Vui lòng rút gọn nội dung rồi thử lại.');
+        return;
+      }
+      if (!response.ok && response.status !== 422) {
+        restorePending(pendingFields, previousStatuses);
+        throw new Error('FORM_REQUEST_FAILED');
+      }
+      const validation = { accepted: result.accepted, rejected: result.rejected || [], status: result.status };
+      const applied = applyValidationState(validation, itemIds, { clearStale: true, canApply: unchanged });
+      displayValidationErrors(result.rejected || [], itemIds, unchanged);
+      for (const field of pendingFields) {
+        if (!unchanged(field)) continue;
+        if (applied.rejectedByField.has(field)) continue;
+        if (applied.accepted.has(field)) setFieldStatus(field, 'accepted', 'Đã xác thực hợp lệ. Bản thử nghiệm chưa lưu thông tin.');
+        else restorePending(new Set([field]), previousStatuses);
+      }
+      const acceptedCount = [...pendingFields].filter((field) => applied.accepted.has(field) && !applied.rejectedByField.has(field) && unchanged(field)).length;
+      const rejectedCount = applied.rejectedByField.size;
+      if (result.status === 'VALID' && rejectedCount === 0) {
+        showSuccess('Thông tin vận chuyển đã đầy đủ và hợp lệ. Đây là bản kiểm tra, chưa lưu hoặc tạo đơn hàng.');
+      } else {
+        status(`Đã xác thực hợp lệ ${acceptedCount} trường. ${rejectedCount} trường cần chỉnh sửa theo hướng dẫn bên dưới.`, 'error');
+      }
+    } catch {
+      showError('Không thể lưu hoặc kiểm tra thông tin. Vui lòng thử lại.');
+    }
     finally { if (!closed) { submitButton.disabled = false; submitButton.textContent = token ? 'Lưu thông tin' : 'Gửi yêu cầu'; } }
   }
 
   for (const field of topFields) {
     const input = document.getElementById(field);
-    input.addEventListener('input', () => { if (token) markDirty(field); });
+    input.addEventListener('input', () => markDirty(field));
+    input.addEventListener('change', () => markDirty(field));
   }
   addButton.addEventListener('click', () => addCargoItem());
   form.addEventListener('submit', submitForm);

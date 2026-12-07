@@ -8,6 +8,7 @@ import { recordCrmInteraction } from '../../modules/customer/service';
 import { isValidVNPhone } from '../extraction/express';
 import { getHumanPauseUntil } from './handover/pause';
 import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking';
+import { hasActiveTestSessionForAliases } from './test-session';
 
 export function startIdleFollowUp() {
 setInterval(async () => {
@@ -17,6 +18,7 @@ setInterval(async () => {
 
   for (const [uid, sess] of zaloUserSessions.entries()) {
     if (uid === supplierState.dceOpsUserId || uid === supplierState.defaultSupplierUserId) continue;
+    if (hasActiveTestSessionForAliases([...new Set([uid, ...getLinkedZaloIds(uid)])])) continue;
     if (sess.isPaused || sess.idleFollowUpSent || sess.currentInfo?.isComplete) continue;
     const pauseUntil = await getHumanPauseUntil(getLinkedZaloIds(uid));
     if (sess.humanTakeover || (pauseUntil && pauseUntil > now)) continue;

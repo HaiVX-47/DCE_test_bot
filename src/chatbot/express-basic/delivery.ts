@@ -1,12 +1,15 @@
 import { getHumanPauseUntil } from '../conversation/handover/pause';
 import { sendChatbotReply } from '../../modules/zalo/messaging/notifications/chatbot';
-import { canSendZaloOA } from '../../modules/zalo/messaging/policy';
+import { sendTestScopedReply } from '../../modules/zalo/messaging/notifications/chatbot';
+import { canSendZaloOA, type TestSendContext } from '../../modules/zalo/messaging/policy';
 import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking';
 import { findExistingConversationSession, isAutomatedConversationPaused } from '../conversation/service';
 import { recordCrmInteraction } from '../../modules/customer/service';
 import { expressDraftToCrmInfo } from './crm-adapter';
 import { getSession, isCurrentSession, withSessionLock } from './session';
 import type { ExpressBasicSession } from './types';
+import { getTestSessionById, isCurrentTestSession } from '../conversation/test-session';
+import { getConversationGeneration } from '../conversation/locks';
 
 export interface FormQuoteDeliveryResult {
   status: 'WEB_POLLING' | 'SENT' | 'ALREADY_HANDLED' | 'STALE' | 'SUPPRESSED' | 'UNKNOWN';
@@ -30,6 +33,10 @@ export async function deliverFormQuoteLocked(session: ExpressBasicSession, quote
     const latest = session.quoteHistory.at(-1);
     if (!isCurrentSession(session) || !quote || quote.source !== 'FORM' || quote !== latest || quote.draftVersion !== session.draftVersion || session.status !== 'ACTIVE') {
       return { status: 'STALE', quoteVersion };
+    }
+
+    if (session.owner.mode === 'TEST') {
+      return deliverTestFormQuoteLocked(session, quote, quoteVersion);
     }
 
     const key = String(quoteVersion);
@@ -89,4 +96,45 @@ export async function deliverFormQuoteLocked(session: ExpressBasicSession, quote
       steps: [{ node: 'express_form_quote_delivery', status: 'ok', reason: 'FORM_QUOTE_SENT', detail: { sessionId, quoteVersion, draftVersion: quote.draftVersion, deliveryStatus: 'SENT' } }],
     });
     return { status: 'SENT', quoteVersion };
+}
+
+async function deliverTestFormQuoteLocked(session: ExpressBasicSession, quote: NonNullable<ExpressBasicSession['quoteHistory'][number]>, quoteVersion: number): Promise<FormQuoteDeliveryResult> {
+  const owner = session.owner;
+  if (owner.channel !== 'ZALO' || owner.mode !== 'TEST') return { status: 'STALE', quoteVersion };
+  const test = getTestSessionById(owner.conversationSessionId);
+  if (!test || !isCurrentTestSession(test) || test.oaId !== owner.oaId || test.recipientUserId !== owner.recipientUserId || !isCurrentSession(session)) return { status: 'STALE', quoteVersion };
+  const key = String(quoteVersion);
+  if (session.quoteDelivery[key] && session.quoteDelivery[key] !== 'PENDING') return { status: 'ALREADY_HANDLED', quoteVersion };
+  const aliases = [...new Set([...test.aliases, ...test.aliases.flatMap(getLinkedZaloIds)])];
+  const pauseUntil = await getHumanPauseUntil(aliases);
+  const generation = getConversationGeneration(aliases);
+  if (test.isPaused || (pauseUntil && pauseUntil > Date.now())) {
+    session.quoteDelivery[key] = 'SUPPRESSED';
+    return { status: 'SUPPRESSED', quoteVersion };
+  }
+  const stillValid = () => isCurrentTestSession(test) && isCurrentSession(session) && !test.isPaused &&
+    session.quoteHistory.at(-1) === quote && quote.draftVersion === session.draftVersion &&
+    getConversationGeneration(aliases) === generation;
+  const context: TestSendContext = { testSessionId: test.id, oaId: test.oaId, stillValid };
+  if (!canSendZaloOA(test.recipientUserId, context) || !stillValid()) {
+    session.quoteDelivery[key] = 'SUPPRESSED';
+    return { status: 'SUPPRESSED', quoteVersion };
+  }
+  session.quoteDelivery[key] = 'SENDING';
+  const latestPause = await getHumanPauseUntil(aliases);
+  if (!stillValid() || (latestPause && latestPause > Date.now())) {
+    session.quoteDelivery[key] = 'SUPPRESSED';
+    return { status: 'SUPPRESSED', quoteVersion };
+  }
+  const sent = await sendTestScopedReply(test.recipientUserId, quote.reply, 'AI_REPLY', context);
+  if (!sent || !stillValid()) {
+    if (isCurrentTestSession(test) && isCurrentSession(session)) session.quoteDelivery[key] = sent ? 'SUPPRESSED' : 'UNKNOWN';
+    return { status: sent ? 'SUPPRESSED' : 'UNKNOWN', quoteVersion };
+  }
+  session.quoteDelivery[key] = 'SENT';
+  session.history.push({ role: 'model', content: quote.reply });
+  if (session.history.length > 40) session.history.splice(0, session.history.length - 40);
+  session.updatedAt = Date.now();
+  test.messages.push({ role: 'model', content: quote.reply, timestamp: Date.now(), aiTrace: { source: 'rule', reason: 'FORM_QUOTE_SENT', quoteVersion } });
+  return { status: 'SENT', quoteVersion };
 }

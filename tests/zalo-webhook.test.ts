@@ -9,7 +9,7 @@ import { createZaloWebhookRouter } from '../src/modules/zalo/webhook';
 import { clearHumanPause, getHumanPauseUntil } from '../src/chatbot/conversation/handover/pause';
 import { zaloUserSessions } from '../src/chatbot/conversation/state';
 import { inMemoryCustomers } from '../src/modules/customer/state';
-import { hasTestSendUnlock, revokeTestSendUnlock } from '../src/modules/zalo/messaging/test-send-unlock';
+import { clearTestSessionsForTests, findTestSession } from '../src/chatbot/conversation/test-session';
 import { runtime } from '../src/config/runtime';
 import { getOAuthRedirectUri } from '../src/modules/zalo/routes';
 import { accessGuard } from '../src/shared/access-guard';
@@ -130,8 +130,8 @@ test('a signed employee OA message reaches the authenticated Human Handover path
 
 test('duplicate signed #test message IDs do not reapply the command after a later #endtest', async () => {
   const customerId = `direct-dedupe-${Date.now()}`;
-  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
-  process.env.ZALO_TEST_ALLOWED_USER_IDS = customerId;
+  const originalOpen = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
   const event = {
     app_id: APP_ID, event_name: 'user_send_text', timestamp: String(Date.now()),
     sender: { id: customerId }, user_id_by_app: customerId,
@@ -139,7 +139,7 @@ test('duplicate signed #test message IDs do not reapply the command after a late
   };
   await withWebhook(async (base) => {
     assert.equal((await postEvent(base, event)).status, 200);
-    await waitFor(() => hasTestSendUnlock(customerId));
+    await waitFor(() => Boolean(findTestSession('test-oa', [customerId])));
 
     const endTestEvent = {
       ...event,
@@ -147,18 +147,18 @@ test('duplicate signed #test message IDs do not reapply the command after a late
       message: { msg_id: `endtest-${customerId}`, text: '#endtest' },
     };
     assert.equal((await postEvent(base, endTestEvent)).status, 200);
-    await waitFor(() => !hasTestSendUnlock(customerId));
+    await waitFor(() => !findTestSession('test-oa', [customerId]));
 
     // Replaying the original signed message must not restore the test unlock.
     assert.equal((await postEvent(base, event)).status, 200);
     await new Promise((resolve) => setTimeout(resolve, 80));
-    assert.equal(hasTestSendUnlock(customerId), false);
+    assert.equal(findTestSession('test-oa', [customerId]), undefined);
   });
-  revokeTestSendUnlock([customerId]);
+  clearTestSessionsForTests();
   zaloUserSessions.delete(customerId);
   inMemoryCustomers.delete(customerId);
-  if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
-  else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
+  if (originalOpen === undefined) delete process.env.ZALO_TEST_OPEN;
+  else process.env.ZALO_TEST_OPEN = originalOpen;
 });
 
 test('signed bot outbound events are acknowledged and ignored instead of looping into chat', async () => {
@@ -257,10 +257,10 @@ test('relayed Ops messages reach the shared Human Handover controller', async ()
   inMemoryCustomers.delete(customerId);
 });
 
-test('relayed #test obeys allowlist and duplicate message IDs stay deduplicated', async () => {
+test('relayed #test creates an isolated sandbox and duplicate message IDs stay deduplicated', async () => {
   const customerId = `relay-dedupe-${Date.now()}`;
-  const originalAllowlist = process.env.ZALO_TEST_ALLOWED_USER_IDS;
-  process.env.ZALO_TEST_ALLOWED_USER_IDS = customerId;
+  const originalOpen = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
   const event = {
     app_id: APP_ID, event_name: 'user_send_text', timestamp: String(Date.now()),
     sender: { id: customerId }, user_id_by_app: customerId,
@@ -269,23 +269,23 @@ test('relayed #test obeys allowlist and duplicate message IDs stay deduplicated'
   try {
     await withWebhook(async (base) => {
       assert.equal((await postRelayEvent(base, event)).status, 202);
-      await waitFor(() => hasTestSendUnlock(customerId));
+      await waitFor(() => Boolean(findTestSession('test-oa', [customerId])));
       const endEvent = {
         ...event, timestamp: String(Date.now()),
         message: { msg_id: `relay-endtest-${customerId}`, text: '#endtest' },
       };
       assert.equal((await postRelayEvent(base, endEvent)).status, 202);
-      await waitFor(() => !hasTestSendUnlock(customerId));
+      await waitFor(() => !findTestSession('test-oa', [customerId]));
       assert.equal((await postRelayEvent(base, event)).status, 202);
       await new Promise((resolve) => setTimeout(resolve, 80));
-      assert.equal(hasTestSendUnlock(customerId), false);
+      assert.equal(findTestSession('test-oa', [customerId]), undefined);
     }, { relaySecret: () => 'relay-test-secret', relayOnly: () => true });
   } finally {
-    revokeTestSendUnlock([customerId]);
+    clearTestSessionsForTests();
     zaloUserSessions.delete(customerId);
     inMemoryCustomers.delete(customerId);
-    if (originalAllowlist === undefined) delete process.env.ZALO_TEST_ALLOWED_USER_IDS;
-    else process.env.ZALO_TEST_ALLOWED_USER_IDS = originalAllowlist;
+    if (originalOpen === undefined) delete process.env.ZALO_TEST_OPEN;
+    else process.env.ZALO_TEST_OPEN = originalOpen;
   }
 });
 
@@ -302,7 +302,7 @@ test('Compose attaches only the app to the shared relay network and deploy ensur
   assert.match(compose, /ZALO_APP_SECRET: \$\{ZALO_APP_SECRET:-\}/u);
   assert.match(compose, /ZALO_OA_ACCESS_TOKEN: \$\{ZALO_OA_ACCESS_TOKEN:-\}/u);
   assert.match(compose, /ZALO_REFRESH_TOKEN: \$\{ZALO_REFRESH_TOKEN:-\}/u);
-  assert.match(compose, /ZALO_TEST_ALLOWED_USER_IDS: \$\{ZALO_TEST_ALLOWED_USER_IDS:-\}/u);
+  assert.match(compose, /ZALO_TEST_OPEN: \$\{ZALO_TEST_OPEN:-false\}/u);
   assert.match(compose, /ZALO_WEBHOOK_RELAY_SECRET: \$\{ZALO_WEBHOOK_RELAY_SECRET:-\}/u);
   assert.match(compose, /ZALO_WEBHOOK_RELAY_ONLY: \$\{ZALO_WEBHOOK_RELAY_ONLY:-true\}/u);
   assert.match(compose, /dce-test-bot-relay/u);

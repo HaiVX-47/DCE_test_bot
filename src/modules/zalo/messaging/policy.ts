@@ -1,10 +1,15 @@
 import { liveZalo } from '../../../config/env';
-import { hasTestSendUnlock, isTestUserAllowed } from './test-send-unlock';
-export { hasTestSendUnlock } from './test-send-unlock';
-import { getLinkedZaloIds } from './outbound-tracking';
+import { getTestSessionById } from '../../../chatbot/conversation/test-session';
 
-// Preserve the existing live switch and per-user 30-minute #test exception.
-export function canSendZaloOA(userId: string): boolean {
-  const linkedIds = getLinkedZaloIds(userId);
-  return liveZalo || (isTestUserAllowed(linkedIds) && linkedIds.some((id) => hasTestSendUnlock(id)));
+export interface TestSendContext {
+  testSessionId: string;
+  oaId: string;
+  stillValid?: () => boolean;
+}
+
+/** A sandbox exception is valid only when each outbound request carries its owning session context. */
+export function canSendZaloOA(userId: string, context?: TestSendContext): boolean {
+  if (!context) return liveZalo;
+  const test = getTestSessionById(context.testSessionId);
+  return Boolean(test && test.oaId === context.oaId && test.recipientUserId === userId && (!context.stillValid || context.stillValid()));
 }
