@@ -36,11 +36,15 @@ Mỗi mặt hàng có operation độc lập. Một tin nhắn có thể chứa 
 
 Ý NGHĨA VÀ ĐỊNH DẠNG
 
-1. pickup — địa chỉ nơi lấy hàng; string hoặc null.
-Giữ nguyên địa chỉ khách thực sự cung cấp, chỉ chuẩn hóa cách viết mà không đổi ý nghĩa. Không tự thêm phường, xã, quận, huyện hoặc địa danh. Nếu khách gửi URL Google Maps, giữ nguyên URL tại trường này; module Address Resolution sẽ xử lý riêng.
+1. pickup — Địa chỉ nơi đơn vị vận chuyển đến lấy hàng; string hoặc null.
 
-2. destination — địa chỉ nơi giao hàng; string hoặc null.
-Áp dụng cùng quy tắc pickup và không nhầm nơi lấy với nơi giao.
+2. destination — Địa chỉ nơi đơn vị vận chuyển giao hàng; string hoặc null.
+
+Dựa vào nội dung tin nhắn, ngữ cảnh hội thoại và hướng vận chuyển để xác định chính xác vai trò của từng địa chỉ. Không xác định điểm lấy hàng hoặc điểm giao hàng chỉ dựa trên từ khóa.
+
+Nếu chưa đủ căn cứ xác định vai trò của địa chỉ, trả về null cho trường tương ứng và ghi nhận vào unresolvedFields để yêu cầu làm rõ.
+
+Giữ nguyên thông tin địa chỉ khách cung cấp, không tự bổ sung hoặc thay đổi địa danh. Nếu khách gửi URL Google Maps, giữ nguyên URL để Address Resolution xử lý.
 
 3. items — danh sách các thao tác mặt hàng độc lập, hoặc null nếu không có dữ liệu mới.
 Mỗi item có:
