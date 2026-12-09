@@ -9,6 +9,7 @@ import { clearExpressBasicSessionsForTests, getOrCreateSession, getOrCreateZaloS
 import { getCurrentValidation, getValidCurrentQuote, maybeGenerateQuote } from '../src/chatbot/express-basic/pricing/service';
 import { adaptExpressDraftToPricing } from '../src/chatbot/express-basic/pricing/adapter';
 import { pricingState } from '../src/modules/pricing/state';
+import { calculateDCExpressPriceFromShippingInfo } from '../src/modules/pricing/engine';
 import type { ExpressBasicAnalysis, ExpressBasicSession } from '../src/chatbot/express-basic/types';
 import type { ModelCall } from '../src/chatbot/services/gemini-client';
 import { formsRouter } from '../src/modules/forms/routes';
@@ -43,7 +44,7 @@ async function withFormsServer(run: (base: string) => Promise<void>) {
   finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
 }
 
-const analysis = (intent: ExpressBasicAnalysis['intent'], reply = ''): ExpressBasicAnalysis => ({ intent, matchedIntents: [intent], reason: 'mock test', reply, spamAssessment: { isSpam: false, reason: 'valid test message' } });
+const analysis = (_legacyLabel: string, reply = '', fields: ExpressBasicAnalysis['fields'] = { pickup: null, destination: null, items: null, deliveryTime: null, senderName: null, senderPhone: null, receiverName: null, receiverPhone: null, notes: null }): ExpressBasicAnalysis => ({ fields, unresolvedFields: [], requestQuote: false, stopRequested: false, reply, spamAssessment: { isSpam: false, reason: 'valid test message' } });
 
 test('incomplete draft is not priced', () => {
   clearExpressBasicSessionsForTests();
@@ -90,22 +91,12 @@ test('ADD of another cargo item preserves the existing item and automatically re
   const first = maybeGenerateQuote(session, { source: 'CHAT' });
   assert.equal(first.quote?.quoteVersion, 1);
   const startingVersion = session.draftVersion;
+  let modelCallCount = 0;
   const call: ModelCall = async (_system, input) => {
-    if ((input as any).message !== undefined) {
-      return { value: analysis('PROVIDE_INFO'), detail: { model: 'mock-gemini' } };
+    if (modelCallCount++ === 0) {
+      return { value: analysis('PROVIDE_INFO', '', { pickup: null, destination: null, items: [{ operationId: 'add-clothes', operation: 'ADD', id: null, name: 'Quần áo', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }], deliveryTime: null, senderName: null, senderPhone: null, receiverName: null, receiverPhone: null, notes: null }), detail: { model: 'mock-gemini' } };
     }
-    return {
-      value: {
-        status: 'DONE',
-        fields: {
-          pickup: null, destination: null,
-          items: [{ operationId: 'add-clothes', operation: 'ADD', id: null, name: 'Quần áo', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }],
-          deliveryTime: null, notes: null,
-        },
-        unresolvedFields: [],
-      },
-      detail: { model: 'mock-gemini' },
-    };
+    return { value: { reply: 'Đã cập nhật và tính lại báo giá.' }, detail: { model: 'mock-gemini' } };
   };
   const response = await processExpressBasic(session, 'Mình muốn thêm 10 cân quần áo', call);
   assert.equal(response.draftVersion, startingVersion + 1);
@@ -144,7 +135,8 @@ test('quantity-only draft change increments version and passes group total weigh
   assert.equal(unchanged.versionAfter, changed.versionAfter);
   assert.deepEqual(unchanged.changedFields, []);
   const dims = adaptExpressDraftToPricing({ ...session.draft, items: [{ ...session.draft.items[0], quantity: 2, dimensions: { length: 30, width: 20, height: 10 } }] });
-  assert.deepEqual(dims, { ok: false, reason: 'LEGACY_ENGINE_CANNOT_REPRESENT_MULTIPLE_PACKAGE_DIMENSIONS' });
+  assert.equal(dims.ok, true);
+  if (dims.ok) assert.equal(dims.shippingInfo.cargo.totalVolumeCm3, 12_000);
   clearExpressBasicSessionsForTests();
 });
 
@@ -169,30 +161,22 @@ test('six-turn item operation regression batches mixed changes and answers total
   ];
   for (let index = 0; index < turns.length; index++) {
     const turnIndex = index;
+    let modelCallCount = 0;
     const call: ModelCall = async (_system, input) => {
-      if (typeof (input as any).address === 'string') return { value: { address: (input as any).address }, detail: { model: 'mock-gemini' } };
-      if ((input as any).message !== undefined) {
-        return { value: analysis(turnIndex === 5 ? 'INQUIRY' : 'PROVIDE_INFO', turnIndex === 5 ? 'Tổng khối lượng hiện tại là 9 kg.' : ''), detail: { model: 'mock-gemini' } };
-      }
-      if ((input as any).mode !== 'EXTRACT') throw new Error('Regression case should not need repair or another model round.');
-      if (turnIndex === 5) throw new Error('Weight inquiry must not invoke information extraction.');
+      if (modelCallCount++ > 0) return { value: { reply: 'Thông tin đã được xử lý.' }, detail: { model: 'mock-gemini' } };
+      if (turnIndex === 5) return { value: analysis('INQUIRY', 'Tổng khối lượng hiện tại là 9 kg.'), detail: { model: 'mock-gemini' } };
       const items = operations[turnIndex].map((operation, opIndex) => {
         const target = operation.target ? session.draft.items.find((item) => item.name === operation.target) : undefined;
-        return {
-          operationId: `turn-${turnIndex + 1}-operation-${opIndex + 1}`,
-          operation: operation.operation,
-          id: operation.operation === 'ADD' ? null : target?.id ?? null,
-          name: operation.name,
-          quantity: operation.operation === 'ADD' ? 1 : null,
-          weight: operation.weight ?? null,
-          weightUnit: operation.weightUnit ?? null,
-          dimensions: null,
-        };
+        return { operationId: `turn-${turnIndex + 1}-operation-${opIndex + 1}`, operation: operation.operation, id: operation.operation === 'ADD' ? null : target?.id ?? null, name: operation.name, quantity: operation.operation === 'ADD' ? 1 : null, weight: operation.weight ?? null, weightUnit: operation.weightUnit ?? null, dimensions: null };
       });
-      const fields = turnIndex === 0
-        ? { pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội', destination: '123 đường Lạch Tray, Phường Lạch Tray, Quận Ngô Quyền, Hải Phòng', deliveryTime: 'Chiều mai khoảng 14h', notes: null, items }
-        : { pickup: null, destination: null, deliveryTime: null, notes: null, items };
-      return { value: { status: 'DONE', fields, unresolvedFields: [] }, detail: { model: 'mock-gemini' } };
+      const fields: ExpressBasicAnalysis['fields'] = {
+        pickup: turnIndex === 0 ? '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội' : null,
+        destination: turnIndex === 0 ? '123 đường Lạch Tray, Phường Lạch Tray, Quận Ngô Quyền, Hải Phòng' : null,
+        deliveryTime: turnIndex === 0 ? 'Chiều mai khoảng 14h' : null,
+        senderName: null, senderPhone: null, receiverName: null, receiverPhone: null,
+        notes: null, items,
+      };
+      return { value: analysis('PROVIDE_INFO', '', fields), detail: { model: 'mock-gemini' } };
     };
     const beforeQuoteCount = session.quoteHistory.length;
     const beforeVersion = session.draftVersion;
@@ -251,7 +235,7 @@ test('pending invalid edit blocks current quote and never reuses the preceding p
   const session = readySession('quote-invalid-edit');
   const previous = maybeGenerateQuote(session, { source: 'CHAT' }).quote;
   updateDraft(session, { items: [{ operationId: 'update-cargo', operation: 'UPDATE', id: 'cargo-1', weight: -4, weightUnit: 'kg' }] }, 'CHAT');
-  rememberPendingUpdateIssues(session, [{ field: 'items[cargo-1].weight', code: 'INVALID_WEIGHT', message: 'Cân nặng không hợp lệ.' }]);
+  rememberPendingUpdateIssues(session, [{ field: 'items[cargo-1].weight', code: 'INVALID_REQUESTED_UPDATE', message: 'Cân nặng thay đổi chưa được áp dụng.' }]);
   assert.equal(getCurrentValidation(session).status, 'NEED_CLARIFICATION');
   assert.equal(getValidCurrentQuote(session), null);
   const result = maybeGenerateQuote(session, { source: 'CHAT' });
@@ -264,7 +248,7 @@ test('INQUIRY receives no stale quote after a failed change and Gemini gets curr
   clearExpressBasicSessionsForTests();
   const session = readySession('quote-inquiry-invalid');
   maybeGenerateQuote(session, { source: 'CHAT' });
-  rememberPendingUpdateIssues(session, [{ field: 'items[cargo-1].weight', code: 'INVALID_WEIGHT', message: 'Cân nặng không hợp lệ.' }]);
+  rememberPendingUpdateIssues(session, [{ field: 'items[cargo-1].weight', code: 'INVALID_REQUESTED_UPDATE', message: 'Cân nặng thay đổi chưa được áp dụng.' }]);
   let inputSeen: any;
   const call: ModelCall = async (_system, input) => {
     inputSeen = input;
@@ -272,7 +256,7 @@ test('INQUIRY receives no stale quote after a failed change and Gemini gets curr
   };
   const response = await processExpressBasic(session, 'Tôi còn thiếu thông tin gì?', call);
   assert.equal(inputSeen.currentQuote, null);
-  assert.ok(inputSeen.currentValidation.rejected.some((issue: any) => issue.code === 'INVALID_WEIGHT'));
+  assert.ok(inputSeen.currentValidation.rejected.some((issue: any) => issue.code === 'INVALID_REQUESTED_UPDATE'));
   assert.equal(response.reply, 'Đơn đang thiếu cân nặng hợp lệ.');
   clearExpressBasicSessionsForTests();
 });
@@ -344,7 +328,7 @@ test('concurrent source updates serialize and do not duplicate an identical quot
   clearExpressBasicSessionsForTests();
 });
 
-test('multiple weights in kg and g are aggregated safely; multi-item sizes are unavailable', () => {
+test('multiple weights and dimension groups aggregate safely for pricing', () => {
   const weightedDraft = fullDraft([{ weight: 1, weightUnit: 'kg' }, { weight: 500, weightUnit: 'g' }]);
   const weighted = adaptExpressDraftToPricing(weightedDraft);
   assert.equal(weighted.ok, true);
@@ -355,8 +339,29 @@ test('multiple weights in kg and g are aggregated safely; multi-item sizes are u
     { weight: 2, weightUnit: 'kg', dimensions: { length: 20, width: 20, height: 20 } },
   ]);
   const sized = adaptExpressDraftToPricing(sizedDraft);
-  assert.equal(sized.ok, false);
-  if (!sized.ok) assert.equal(sized.reason, 'LEGACY_ENGINE_SUPPORTS_ONE_SHARED_DIMENSIONS_TUPLE');
+  assert.equal(sized.ok, true);
+  if (sized.ok) {
+    assert.equal(sized.shippingInfo.cargo.totalVolumeCm3, 9_000);
+    const price = calculateDCExpressPriceFromShippingInfo(sized.shippingInfo, pricingState.activeStandardRoutes);
+    assert.equal(price.volumetricWeightRoadKg, 1.8);
+    assert.equal(price.volumetricWeightAirKg, 1.5);
+  }
+});
+
+test('dimension-only groups price by aggregate volume while mixed weight-only and size-only groups stay unsupported', () => {
+  const dimensionOnly = adaptExpressDraftToPricing(fullDraft([
+    { weight: null, weightUnit: 'kg', quantity: 2, dimensions: { length: 30, width: 20, height: 15 } },
+    { weight: null, weightUnit: 'kg', quantity: 1, dimensions: { length: 10, width: 10, height: 10 } },
+  ]));
+  assert.equal(dimensionOnly.ok, true);
+  if (dimensionOnly.ok) assert.equal(dimensionOnly.shippingInfo.cargo.totalVolumeCm3, 19_000);
+
+  const mixed = adaptExpressDraftToPricing(fullDraft([
+    { weight: 10, weightUnit: 'kg' },
+    { weight: null, weightUnit: 'kg', dimensions: { length: 30, width: 20, height: 15 } },
+  ]));
+  assert.equal(mixed.ok, false);
+  if (!mixed.ok) assert.equal(mixed.reason, 'MIXED_CARGO_WEIGHT_DIMENSIONS_UNSUPPORTED');
 });
 
 test('one item with dimensions and no weight is priced by the legacy volumetric calculation', () => {
@@ -369,7 +374,7 @@ test('one item with dimensions and no weight is priced by the legacy volumetric 
   }
 });
 
-test('INQUIRY uses Gemini reply without recreating or replaying the quote', async () => {
+test('explicit request to review the active price reuses and returns the quote with Gemini response', async () => {
   clearExpressBasicSessionsForTests();
   const session = readySession('quote-price-inquiry');
   const quote = maybeGenerateQuote(session, { source: 'CHAT' }).quote!;
@@ -377,29 +382,61 @@ test('INQUIRY uses Gemini reply without recreating or replaying the quote', asyn
   const versionBefore = session.draftVersion;
   const quotesBefore = structuredClone(session.quoteHistory);
   const deliveryBefore = structuredClone(session.quoteDelivery);
-  const geminiReply = 'Dạ, đây là mức giá dự kiến hiện tại ạ.';
+  const geminiReply = 'Dạ, em gửi lại mức giá hiện tại để anh/chị tiện kiểm tra ạ.';
   let calls = 0;
   const call: ModelCall = async (_system, input) => {
     calls++;
-    assert.equal((input as any).currentQuote.quoteVersion, quote.quoteVersion);
-    return { value: analysis('INQUIRY', geminiReply), detail: {} };
+    assert.equal((input as any).currentQuote.quoteNumber, quote.quoteVersion);
+    return calls === 1
+      ? { value: analysis('INQUIRY', ''), detail: {} }
+      : { value: { reply: geminiReply }, detail: {} };
   };
   const response = await processExpressBasic(session, 'Báo giá hiện tại bao nhiêu?', call);
-  assert.equal(response.intent, 'INQUIRY');
-  assert.equal(response.reply, geminiReply);
-  assert.equal(response.aiTrace?.replySource, 'GEMINI');
-  assert.equal(calls, 1);
-  assert.equal(response.quoteVersion, undefined);
+  assert.equal(response.intent, null);
+  assert.ok(response.reply.startsWith(`${quote.reply}\n\n`), `reply=${response.reply}`);
+  assert.ok(response.reply.endsWith(geminiReply));
+  assert.equal(response.aiTrace?.replySource, 'RULE_BASE_AND_GEMINI');
+  assert.equal(calls, 2);
+  assert.equal(response.quoteVersion, quote.quoteVersion);
   assert.equal(session.draftVersion, versionBefore);
   assert.deepEqual(session.draft, draftBefore);
   assert.deepEqual(session.quoteHistory, quotesBefore);
   assert.deepEqual(session.quoteDelivery, deliveryBefore);
   assert.ok(!response.aiTrace?.steps.some((step) => step.node === 'pricing_calculation' || step.node === 'quote_history_update'));
+  assert.equal((response.aiTrace?.steps.find((step) => step.node === 'reply_composition')?.detail as any)?.quoteIncluded, true);
   assert.equal(session.quoteHistory.length, 1);
   clearExpressBasicSessionsForTests();
 });
 
-test('Gemini receives only the last five quote records without truncating session history', async () => {
+test('notes and contact-only updates do not invalidate or regenerate an active quote', async () => {
+  clearExpressBasicSessionsForTests();
+  const session = readySession('quote-non-pricing-fields');
+  const initial = maybeGenerateQuote(session, { source: 'CHAT' }).quote!;
+  updateDraft(session, { notes: 'Xin gọi trước khi đến.' }, 'FORM');
+  const quoteAfterNote = getValidCurrentQuote(session);
+  assert.equal(quoteAfterNote?.quoteVersion, initial.quoteVersion);
+  const reused = maybeGenerateQuote(session, { source: 'CHAT' });
+  assert.equal(reused.created, false);
+  assert.equal(reused.quote?.quoteVersion, initial.quoteVersion);
+  const draft = structuredClone(session.draft);
+  let calls = 0;
+  const call: ModelCall = async (_system, input) => {
+    calls++;
+    if (calls === 1) {
+      return { value: analysis('PROVIDE_INFO', '', { pickup: null, destination: null, items: null, deliveryTime: null, senderName: 'Nguyễn An', senderPhone: null, receiverName: null, receiverPhone: null, notes: null }), detail: {} };
+    }
+    return { value: { reply: 'Em đã cập nhật tên người gửi ạ.' }, detail: {} };
+  };
+  const response = await processExpressBasic(session, 'Người gửi là Nguyễn An', call);
+  assert.equal(response.draftVersion, session.draftVersion);
+  assert.equal(session.draft.notes, draft.notes);
+  assert.equal(session.quoteHistory.length, 1);
+  assert.equal(response.quoteVersion, undefined);
+  assert.equal(response.reply, 'Em đã cập nhật tên người gửi ạ.');
+  clearExpressBasicSessionsForTests();
+});
+
+test('Gemini receives the full quote history without truncating session history', async () => {
   clearExpressBasicSessionsForTests();
   const session = readySession('quote-context-limit');
   for (let index = 0; index < 7; index++) {
@@ -409,8 +446,8 @@ test('Gemini receives only the last five quote records without truncating sessio
 
   const call: ModelCall = async (_system, input) => {
     const context = input as any;
-    assert.equal(context.quoteHistory.length, 5);
-    assert.deepEqual(context.quoteHistory.map((quote: any) => quote.quoteVersion), [3, 4, 5, 6, 7]);
+    assert.equal(context.quoteHistory.length, 7);
+    assert.deepEqual(context.quoteHistory.map((quote: any) => quote.quoteNumber), [1, 2, 3, 4, 5, 6, 7]);
     return { value: analysis('INQUIRY', 'Dạ, em xin giải thích về các báo giá ạ.'), detail: {} };
   };
   await processExpressBasic(session, 'Tại sao giá lại thay đổi?', call);
@@ -428,7 +465,7 @@ test('expired current quote is null in Gemini context; INQUIRY does not refresh 
   const call: ModelCall = async (_system, input) => {
     calls++;
     assert.equal((input as any).currentQuote, null);
-    assert.equal((input as any).quoteHistory.at(-1).quoteVersion, quote.quoteVersion);
+    assert.equal((input as any).quoteHistory.at(-1).quoteNumber, quote.quoteVersion);
     return { value: analysis('INQUIRY', 'Dạ, hiện em chưa có báo giá còn hiệu lực để xác nhận ạ.'), detail: {} };
   };
   const response = await processExpressBasic(session, 'Giá hiện tại bao nhiêu?', call);
@@ -465,16 +502,16 @@ test('unpriced route is recorded without inventing price and active route change
   }
 });
 
-test('Phase 2 after complete chat extraction calls only intent and extraction, not another Gemini quote call', async () => {
+test('unified conversation updates a complete draft and calls final response after pricing', async () => {
   clearExpressBasicSessionsForTests();
   const session = getOrCreateSession('quote-no-gemini-phase2');
   const fields = fullDraft([{ weight: 1, weightUnit: 'kg' }]);
   let calls = 0;
+  let modelCallCount = 0;
   const call: ModelCall = async (_system, input) => {
     calls++;
-    if ((input as any).message) return { value: analysis('PROVIDE_INFO'), detail: {} };
-    if ((input as any).mode === 'EXTRACT') return { value: { status: 'DONE', fields: { pickup: fields.pickup, destination: fields.destination, items: fields.items.map((item, index) => ({ operationId: `add-${index}`, operation: 'ADD', id: null, name: item.name, quantity: 1, weight: item.weight, weightUnit: item.weightUnit, dimensions: item.dimensions })), deliveryTime: fields.deliveryTime, notes: '' }, unresolvedFields: [] }, detail: {} };
-    throw new Error('Phase 2 must not call Gemini.');
+    if (modelCallCount++ === 0) return { value: analysis('PROVIDE_INFO', '', { pickup: fields.pickup, destination: fields.destination, deliveryTime: fields.deliveryTime, items: fields.items.map((cargo, index) => ({ operationId: `add-${index}`, operation: 'ADD', id: null, name: cargo.name, quantity: 1, weight: cargo.weight, weightUnit: cargo.weightUnit, dimensions: cargo.dimensions })), senderName: null, senderPhone: null, receiverName: null, receiverPhone: null, notes: null }), detail: {} };
+    return { value: { reply: 'Đã ghi nhận và báo giá dự kiến.' }, detail: {} };
   };
   const response = await processExpressBasic(session, 'Gửi 1kg hồ sơ từ Hà Nội đến Hải Phòng chiều mai', call);
   assert.equal(response.validation?.status, 'VALID');
@@ -482,6 +519,14 @@ test('Phase 2 after complete chat extraction calls only intent and extraction, n
   assert.equal(response.quote?.status, 'SUCCESS');
   assert.equal(calls, 2);
   assert.equal(session.quoteHistory.length, 1);
+  assert.ok(response.quote?.reply);
+  assert.ok(response.reply.startsWith(`${response.quote!.reply}\n\n`));
+  assert.equal(response.reply.split(response.quote!.reply).length - 1, 1);
+  assert.equal(response.aiTrace?.replySource, 'RULE_BASE_AND_GEMINI');
+  assert.deepEqual(
+    ((response.aiTrace?.steps.find((step) => step.node === 'reply_composition')?.detail) as any),
+    { quoteVersion: 1, quoteUpdated: true, quoteIncluded: true, geminiReplyIncluded: true },
+  );
   assert.equal(session.history.filter((entry) => entry.role === 'model').length, 1);
   clearExpressBasicSessionsForTests();
 });

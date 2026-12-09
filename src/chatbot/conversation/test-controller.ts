@@ -1,4 +1,4 @@
-import { applySpamAssessment, getPauseReason, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, withKeyedSerialLock } from './control';
+import { applySpamAssessment, GEMINI_FAILURE_REPLY, getPauseReason, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, pauseForGeminiFailure, withKeyedSerialLock } from './control';
 import { getHumanPauseUntil } from './handover/pause';
 import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking';
 import { sendTestScopedReply } from '../../modules/zalo/messaging/notifications/chatbot';
@@ -41,7 +41,10 @@ function sendContext(test: TestSandboxSession, stillValid?: () => boolean) {
   return { testSessionId: test.id, oaId: test.oaId, stillValid: () => isCurrentTestSession(test) && (!stillValid || stillValid()) };
 }
 
-export async function routeTestMessage(input: InboundTestMessage): Promise<boolean> {
+export async function routeTestMessage(
+  input: InboundTestMessage,
+  dependencies: { processExpressBasic?: typeof processExpressBasic; sendTestScopedReply?: typeof sendTestScopedReply } = {},
+): Promise<boolean> {
   const command = input.text.trim().toLowerCase();
   const current = findTestSession(input.oaId, input.aliases);
 
@@ -60,10 +63,8 @@ export async function routeTestMessage(input: InboundTestMessage): Promise<boole
     if (!await humanPauseActive(session) && isCurrentTestSession(session)) {
       const text = created
         ? 'Đã tạo phiên thử nghiệm riêng trong 30 phút. Anh/chị có thể bắt đầu trò chuyện.'
-        : session.isPaused
-          ? 'Phiên thử nghiệm hiện tại vẫn còn hiệu lực nhưng đang tạm dừng.'
-          : 'Phiên thử nghiệm hiện tại vẫn đang hoạt động.';
-      await sendTestScopedReply(session.recipientUserId, text, 'TEST_CONTROL', sendContext(session, () => getConversationGeneration(safetyAliases(session)) === generation));
+        : 'Phiên thử nghiệm hiện tại vẫn đang hoạt động.';
+      if (!session.isPaused) await sendTestScopedReply(session.recipientUserId, text, 'TEST_CONTROL', sendContext(session, () => getConversationGeneration(safetyAliases(session)) === generation));
     }
     return true;
   }
@@ -74,6 +75,15 @@ export async function routeTestMessage(input: InboundTestMessage): Promise<boole
   await withKeyedSerialLock(testLocks, `test:${test.id}`, async () => {
     if (!isCurrentTestSession(test)) return;
     if (test.isPaused) {
+      if (input.messageId && test.processedCustomerMessageIds.includes(input.messageId)) return;
+      if (input.messageId) {
+        test.processedCustomerMessageIds.push(input.messageId);
+        if (test.processedCustomerMessageIds.length > 500) test.processedCustomerMessageIds.splice(0, test.processedCustomerMessageIds.length - 500);
+      }
+      test.messages.push({ role: 'user', content: input.text, timestamp: Date.now() });
+      const pausedExpress = getOrCreateZaloSession(buildOwner(test), test.aliases).session;
+      pausedExpress.history.push({ role: 'user', content: input.text });
+      pausedExpress.updatedAt = Date.now();
       recordTestTrace(test, { source: 'CHAT', customerMessage: input.text, deliveryStatus: 'SUPPRESSED', detail: { reason: 'SESSION_ALREADY_PAUSED', pauseReason: test.pauseReason } });
       return;
     }
@@ -125,17 +135,56 @@ export async function routeTestMessage(input: InboundTestMessage): Promise<boole
           return;
         }
         const working = structuredClone(expressSession);
-        const result = await processExpressBasic(working, input.text, undefined, {
+        const result = await (dependencies.processExpressBasic || processExpressBasic)(working, input.text, undefined, {
           channel: 'ZALO', deferTokenRegistry: true, shouldContinue: canContinue,
         });
         aiTrace = result.aiTrace;
+        // Ops notification is a real external side effect; keep its dedupe
+        // marker even if the sandbox turn is superseded before customer reply.
+        if (working.opsNotification && !expressSession.opsNotification) {
+          expressSession.opsNotification = working.opsNotification;
+        }
         if (result.suppressed || !await canContinue()) {
           deliveryStatus = 'SUPPRESSED';
           detail = { reason: result.suppressed ? 'AI_PIPELINE_SUPPRESSED' : 'OUTBOUND_GUARD_OR_HUMAN_HANDOVER' };
           return;
         }
 
+        if (result.geminiFailureCode) {
+          if (!await canContinue()) {
+            deliveryStatus = 'SUPPRESSED';
+            detail = { reason: 'HUMAN_HANDOVER_SUPERSEDED_GEMINI_FAILURE' };
+            return;
+          }
+          working.history = result.newOrder ? [] : working.history.slice(0, expressSession.history.length);
+          working.history.push({ role: 'user', content: input.text });
+          working.updatedAt = Date.now();
+          if (result.newOrder && expressSession.status === 'CLOSED') expressSession = replaceClosedSessionWithNewOrder(expressSession, working);
+          else commitSessionChanges(expressSession, working);
+
+          const delivery = await pauseForGeminiFailure(test, () => {
+            result.aiTrace?.steps.push({ node: 'session_pause', status: 'ok', reason: 'GEMINI_FAILURE', detail: { isPaused: test.isPaused, pauseReason: test.pauseReason, pausedAt: test.pausedAt, fallbackAttempted: true, scope: 'TEST_SANDBOX_SESSION' } });
+            recordTestTrace(test, { source: 'CHAT', customerMessage: input.text, deliveryStatus: 'SUPPRESSED', aiTrace: result.aiTrace, detail: { reason: 'SESSION_PAUSED', pauseReason: test.pauseReason } });
+          }, async () => {
+            if (!await canContinue()) return false;
+            botReply = GEMINI_FAILURE_REPLY;
+            return (dependencies.sendTestScopedReply || sendTestScopedReply)(test.recipientUserId, GEMINI_FAILURE_REPLY, 'AI_PAUSE_NOTICE', sendContext(test, () => getConversationGeneration(safetyAliases(test)) === generation));
+          });
+          const sent = delivery.sent;
+          deliveryStatus = sent ? 'SENT' : delivery.pauseCreated ? 'NOT_SENT' : 'SUPPRESSED';
+          detail = { reason: 'GEMINI_FAILURE', code: result.geminiFailureCode, pauseCreated: delivery.pauseCreated, deliveryStatus };
+          if (!delivery.pauseCreated) result.aiTrace?.steps.push({ node: 'session_pause', status: 'skip', reason: 'SESSION_ALREADY_PAUSED', detail: { pauseReason: test.pauseReason } });
+          result.aiTrace?.steps.push({ node: 'gemini_failure_fallback', status: sent ? 'ok' : delivery.pauseCreated ? 'error' : 'skip', reason: sent ? 'FALLBACK_SENT' : delivery.pauseCreated ? 'FALLBACK_SEND_FAILED_OR_GUARD_BLOCKED' : 'FALLBACK_ALREADY_CLAIMED', detail: { deliveryStatus, pauseReason: test.pauseReason, messageLength: GEMINI_FAILURE_REPLY.length } });
+          if (sent && isCurrentTestSession(test)) test.messages.push({ role: 'model', content: GEMINI_FAILURE_REPLY, timestamp: Date.now(), aiTrace: result.aiTrace });
+          if (input.messageId) storeIdempotentResult(expressSession.sessionId, input.messageId, { ...result, reply: deliveryStatus === 'SENT' ? GEMINI_FAILURE_REPLY : '', suppressed: deliveryStatus !== 'SENT' });
+          console.warn(`[GEMINI_FAILURE_PAUSED] test_session=${test.id} code=${result.geminiFailureCode} delivery=${deliveryStatus}`);
+          return;
+        }
+
         applySpamAssessment(test, result.spamAssessment);
+        // Keep the one-shot Ops delivery marker even when this test turn is
+        // subsequently suppressed by the sandbox's anti-spam control.
+        if (working.opsNotification) expressSession.opsNotification = working.opsNotification;
         const pauseReason = getPauseReason(test);
         if (pauseReason) {
           pauseConversation(test, pauseReason);

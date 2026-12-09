@@ -121,18 +121,24 @@ test('rejects zero, negative, non-number weights and unsupported units', () => {
   assert.equal(normalizeFormWeight(5, 'stone'), null);
 });
 
-test('requests clarification for partial dimensions and permits null dimensions', () => {
+test('accepts partial optional dimensions when weight is valid and permits null dimensions', () => {
   assert.equal(validDimensions(null), false);
-  const missing = validateExpressForm({
+  const partialWithWeight = validateExpressForm({
     ...validBase,
     items: [{ name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: { length: 30, width: 20, height: null } }],
   });
-  assert.ok(missing.rejected.some((issue) => issue.code === 'DIMENSIONS_INCOMPLETE'));
+  assert.equal(partialWithWeight.status, 'VALID');
   const absent = validateExpressForm({
     ...validBase,
     items: [{ name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }],
   });
   assert.equal(absent.status, 'VALID');
+
+  const partialWithoutWeight = validateExpressForm({
+    ...validBase,
+    items: [{ name: 'Hoa quả', quantity: 1, weight: null, weightUnit: 'kg', dimensions: { length: 30, width: 20, height: null } }],
+  });
+  assert.ok(partialWithoutWeight.rejected.some((issue) => issue.code === 'DIMENSIONS_INCOMPLETE'));
 });
 
 test('rejects generic cargo name and requires item-level weight or dimensions', () => {
@@ -148,9 +154,26 @@ test('rejects generic cargo name and requires item-level weight or dimensions', 
   assert.ok(missing.rejected.some((issue) => issue.code === 'CARGO_DETAILS_REQUIRED'));
 });
 
-test('asks for more specific text addresses and keeps accepted item data', () => {
-  const result = validateExpressForm({ ...validBase, pickup: 'Hà Nội' });
+test('Express Basic form cargo policy accepts weight without a descriptive name', () => {
+  const accepted = validateExpressForm({
+    ...validBase,
+    items: [{ name: 'bưu phẩm', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }],
+  }, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
+  assert.equal(accepted.status, 'VALID');
+  assert.equal(accepted.accepted['items[0].weightKg'], 10);
+
+  const noName = validateExpressForm({
+    ...validBase,
+    items: [{ name: '', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }],
+  }, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
+  assert.equal(noName.status, 'VALID');
+  assert.equal(noName.accepted['items[0].weightKg'], 10);
+});
+
+test('asks for city when a text address lacks it and keeps accepted item data', () => {
+  const result = validateExpressForm({ ...validBase, pickup: '293 phố Vọng' });
   assert.ok(result.rejected.some((issue) => issue.field === 'pickup'));
+  assert.ok(result.rejected.some((issue) => issue.field === 'pickup' && issue.code === 'PROVINCE_REQUIRED'));
   assert.equal(result.accepted['items[0].weightKg'], 5);
 });
 
@@ -163,7 +186,7 @@ test('does not fetch shortened or arbitrary links and requests clarification for
   }) as typeof fetch;
   try {
     const mapResult = validateExpressForm({ ...validBase, pickup: 'https://maps.app.goo.gl/example' });
-    assert.ok(mapResult.rejected.some((issue) => issue.code === 'ADDRESS_NEED_CLARIFICATION'));
+    assert.ok(mapResult.rejected.some((issue) => issue.field === 'pickup' && issue.code === 'PROVINCE_REQUIRED'));
     const outside = validateExpressForm({ ...validBase, pickup: 'https://example.com/maps/place/address' });
     assert.ok(outside.rejected.some((issue) => issue.code === 'ADDRESS_URL_NOT_ALLOWED'));
     const insecure = validateExpressForm({ ...validBase, pickup: 'http://maps.google.com/maps?q=Hanoi' });

@@ -1,15 +1,15 @@
 import {
   detectDeliveryTime,
   isGenericCargoWord,
-  isNotValidAddress,
 } from '../../../chatbot/extraction/express';
+import { relativeDate } from '../../../chatbot/validation/field-check';
 import {
-  relativeDate,
-  resolveAddressForDraft,
-  weightKg,
-} from '../../../chatbot/validation/field-check';
-import { parseGoogleMapsLocation } from '../../../shared/data/vnAdministrative';
+  extractGoogleMapsMetadata,
+  parseGoogleMapsLocation,
+  resolveProvinceFromAddress,
+} from '../../../shared/data/vnAdministrative';
 import type {
+  ExpressAddressResolutionState,
   ExpressFormDimensions,
   FormValidationIssue,
   FormValidationResult,
@@ -17,10 +17,22 @@ import type {
 } from './types';
 
 const WEIGHT_UNITS = new Set<WeightUnit>(['kg', 'g', 'lạng', 'yến', 'tạ', 'tấn']);
+const WEIGHT_FACTORS: Record<WeightUnit, number> = {
+  kg: 1,
+  g: 0.001,
+  'lạng': 0.1,
+  'yến': 10,
+  'tạ': 100,
+  'tấn': 1_000,
+};
 const MAX_ITEMS = 20;
 const MAX_TEXT_LENGTH = 2_000;
 
 type RecordValue = Record<string, unknown>;
+export interface ExpressFormValidationOptions {
+  /** Keep historical Form requirements unless the Express Basic caller opts in. */
+  cargoPolicy?: 'LEGACY' | 'EXPRESS_BASIC';
+}
 
 function isRecord(value: unknown): value is RecordValue {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -52,8 +64,11 @@ export function normalizeFormWeight(value: unknown, unit: unknown): number | nul
     return null;
   }
 
-  const kilograms = weightKg(`${value} ${unit}`);
-  return kilograms === null ? null : Math.round(kilograms * 1_000_000) / 1_000_000;
+  const kilograms = value * WEIGHT_FACTORS[unit as WeightUnit];
+  if (!Number.isFinite(kilograms) || kilograms <= 0) return null;
+  const rounded = Math.round(kilograms * 1_000_000) / 1_000_000;
+  // Preserve tiny positive weights instead of rounding them down to zero.
+  return rounded > 0 ? rounded : kilograms;
 }
 
 export function validQuantity(value: unknown): value is number {
@@ -99,7 +114,11 @@ interface AddressCheck {
   issue?: FormValidationIssue;
 }
 
-function validateAddress(rawValue: unknown, field: 'pickup' | 'destination'): AddressCheck {
+function validateAddress(
+  rawValue: unknown,
+  field: 'pickup' | 'destination',
+  resolution?: ExpressAddressResolutionState,
+): AddressCheck {
   const label = field === 'pickup' ? 'địa chỉ lấy hàng' : 'địa chỉ giao hàng';
   if (!boundedString(rawValue)) {
     return {
@@ -116,6 +135,10 @@ function validateAddress(rawValue: unknown, field: 'pickup' | 'destination'): Ad
     return { issue: { field, code: 'REQUIRED', message: `Vui lòng nhập ${label} cụ thể.` } };
   }
 
+  let city = resolution?.status === 'RESOLVED' && typeof resolution.city === 'string'
+    ? resolution.city
+    : resolveProvinceFromAddress(cleaned).city;
+  let source = city ? 'customer_provided_city' : 'unresolved';
   if (looksLikeUrl(cleaned)) {
     if (!isAllowedMapsUrl(cleaned)) {
       return {
@@ -128,66 +151,29 @@ function validateAddress(rawValue: unknown, field: 'pickup' | 'destination'): Ad
     }
 
     const parsed = parseGoogleMapsLocation(cleaned);
-    const candidate = parsed?.address?.trim() ?? '';
-    const coordsOnly = /(?:@|[?&]q=|\b)(-?\d{1,2}\.\d{3,8})[,\s]+(-?\d{1,3}\.\d{3,8})/iu.test(cleaned)
-      && !/\/place\//iu.test(cleaned)
-      && !/[?&]q=(?!-?\d)/iu.test(cleaned);
-    const resolved = candidate ? resolveAddressForDraft(candidate) : null;
-    const ready = Boolean(
-      parsed?.hasWardCommune &&
-      resolved?.addressReady &&
-      !isNotValidAddress(candidate) &&
-      !coordsOnly,
-    );
-
-    if (!ready || !parsed || !candidate) {
-      return {
-        issue: {
-          field,
-          code: 'ADDRESS_NEED_CLARIFICATION',
-          message: `Chưa đọc được ${label} đủ cụ thể từ link. Vui lòng nhập thêm tên đường, số nhà hoặc địa điểm cụ thể.`,
-        },
-      };
-    }
-
-    return {
-      accepted: {
-        raw,
-        address: candidate,
-        source: 'google_maps_url_parsed_locally',
-        addressResolution: 'local_parser_candidate',
-        apiVerified: false,
-      },
-    };
+    const metadata = extractGoogleMapsMetadata(cleaned);
+    city = resolveProvinceFromAddress(parsed?.address || metadata.placeName || '').city
+      || ((metadata.coordinateSource === 'PLACE' || metadata.coordinateSource === 'QUERY')
+        ? resolveProvinceFromAddress(metadata.areaHint || '').city
+        : null)
+      || city;
+    source = city ? 'google_maps_local_data' : 'google_maps_unresolved';
   }
 
-  if (isNotValidAddress(cleaned)) {
-    return {
-      issue: {
-        field,
-        code: 'ADDRESS_INCOMPLETE',
-        message: `Vui lòng bổ sung ${label} cụ thể, gồm tên đường hoặc địa điểm nhận diện được.`,
-      },
-    };
-  }
-  const resolved = resolveAddressForDraft(cleaned);
-  if (!resolved.addressReady) {
-    return {
-      issue: {
-        field,
-        code: 'ADDRESS_INCOMPLETE',
-        message: `Vui lòng bổ sung ${label} cụ thể hơn (ví dụ số nhà, tên đường hoặc địa điểm).`,
-      },
-    };
-  }
-
+  const issue = city ? undefined : {
+    field,
+    code: 'PROVINCE_REQUIRED',
+    message: `Em đã ghi nhận địa chỉ. Anh/chị vui lòng bổ sung tỉnh/thành phố của ${field === 'pickup' ? 'điểm lấy hàng' : 'điểm giao hàng'} để em tính giá ạ.`,
+  };
   return {
     accepted: {
       raw,
-      address: resolved.address,
-      source: resolved.addressResolution,
+      address: raw.trim(),
+      city,
+      source,
       apiVerified: false,
     },
+    ...(issue ? { issue } : {}),
   };
 }
 
@@ -196,6 +182,7 @@ function validateItem(
   index: number,
   accepted: RecordValue,
   issues: FormValidationIssue[],
+  cargoPolicy: ExpressFormValidationOptions['cargoPolicy'] = 'LEGACY',
 ): void {
   const prefix = `items[${index}]`;
   if (!isRecord(itemValue)) {
@@ -205,10 +192,13 @@ function validateItem(
 
   const nameValue = itemValue.name;
   const name = typeof nameValue === 'string' ? nameValue.trim() : '';
-  const nameValid = name.length > 0 && name.length <= 200 && !isGenericCargoWord(name);
-  if (typeof nameValue !== 'string') {
+  const expressBasic = cargoPolicy === 'EXPRESS_BASIC';
+  const nameValid = expressBasic
+    ? typeof nameValue === 'string' && name.length > 0 && name.length <= 200
+    : name.length > 0 && name.length <= 200 && !isGenericCargoWord(name);
+  if (!expressBasic && typeof nameValue !== 'string') {
     addIssue(issues, `${prefix}.name`, 'INVALID_TYPE', 'Tên hàng hóa phải là văn bản.');
-  } else if (!nameValid) {
+  } else if (!expressBasic && !nameValid) {
     addIssue(
       issues,
       `${prefix}.name`,
@@ -229,34 +219,21 @@ function validateItem(
   const weightValue = itemValue.weight;
   const weightUnit = itemValue.weightUnit;
   const unitValid = typeof weightUnit === 'string' && WEIGHT_UNITS.has(weightUnit as WeightUnit);
-  if (!unitValid) {
-    addIssue(issues, `${prefix}.weightUnit`, 'INVALID_WEIGHT_UNIT', 'Đơn vị cân nặng không hợp lệ.');
-  }
   const weightWasProvided = weightValue !== null;
   const normalizedWeight = typeof weightValue === 'number' && unitValid
     ? normalizeFormWeight(weightValue, weightUnit)
     : null;
-  if (weightValue === undefined || (weightWasProvided && (typeof weightValue !== 'number' || normalizedWeight === null))) {
-    addIssue(
-      issues,
-      `${prefix}.weight`,
-      'INVALID_WEIGHT',
-      'Cân nặng phải là số lớn hơn 0 và dùng đúng đơn vị kg, g, lạng, yến, tạ hoặc tấn.',
-    );
-  }
 
   const dimensionsValue = itemValue.dimensions;
   let dimensions: ExpressFormDimensions | null = null;
-  if (dimensionsValue === undefined) {
-    addIssue(issues, `${prefix}.dimensions`, 'INVALID_TYPE', 'Kích thước phải là null hoặc có đủ ba chiều.');
-  } else if (dimensionsValue !== null) {
+  if (dimensionsValue !== null && dimensionsValue !== undefined) {
     if (validDimensions(dimensionsValue)) {
       dimensions = {
         length: dimensionsValue.length,
         width: dimensionsValue.width,
         height: dimensionsValue.height,
       };
-    } else {
+    } else if (normalizedWeight === null) {
       addIssue(
         issues,
         `${prefix}.dimensions`,
@@ -266,12 +243,32 @@ function validateItem(
     }
   }
 
-  if (nameValid && normalizedWeight !== null) accepted[`${prefix}.weightKg`] = normalizedWeight;
-  if (nameValid && validQuantity(quantity) && normalizedWeight !== null) accepted[`${prefix}.totalWeightKg`] = normalizedWeight * quantity;
-  if (nameValid && dimensions) accepted[`${prefix}.dimensions`] = dimensions;
+  // Cargo weight and dimensions are alternative pricing evidence. A malformed
+  // optional weight or incomplete size must not invalidate usable dimensions
+  // or a valid weight, respectively.
+  const hasDimensionsInput = dimensionsValue !== null && dimensionsValue !== undefined;
+  if (normalizedWeight === null && !dimensions && !hasDimensionsInput
+    && weightValue !== null && weightValue !== undefined) {
+    addIssue(
+      issues,
+      `${prefix}.weight`,
+      'INVALID_WEIGHT',
+      'Cân nặng phải là số lớn hơn 0 và dùng đúng đơn vị kg, g, lạng, yến, tạ hoặc tấn.',
+    );
+  }
+
+  if (normalizedWeight === null && !dimensions && !hasDimensionsInput
+    && weightValue !== null && weightValue !== undefined
+    && typeof weightValue === 'number' && weightValue > 0 && !unitValid) {
+    addIssue(issues, `${prefix}.weightUnit`, 'INVALID_WEIGHT_UNIT', 'Đơn vị cân nặng không hợp lệ.');
+  }
+
+  if ((expressBasic || nameValid) && normalizedWeight !== null) accepted[`${prefix}.weightKg`] = normalizedWeight;
+  if ((expressBasic || nameValid) && validQuantity(quantity) && normalizedWeight !== null) accepted[`${prefix}.totalWeightKg`] = normalizedWeight * quantity;
+  if ((expressBasic || nameValid) && dimensions) accepted[`${prefix}.dimensions`] = dimensions;
 
   const hasAnyEvidence = normalizedWeight !== null || dimensions !== null;
-  if (nameValid && !hasAnyEvidence && !issues.some((issue) => issue.field === `${prefix}.weight` || issue.field === `${prefix}.dimensions`)) {
+  if ((expressBasic || nameValid) && !hasAnyEvidence && !issues.some((issue) => issue.field === `${prefix}.weight` || issue.field === `${prefix}.dimensions`)) {
     addIssue(
       issues,
       `${prefix}.weight`,
@@ -281,7 +278,7 @@ function validateItem(
   }
 }
 
-function validateItems(value: unknown, accepted: RecordValue, issues: FormValidationIssue[]): void {
+function validateItems(value: unknown, accepted: RecordValue, issues: FormValidationIssue[], cargoPolicy: ExpressFormValidationOptions['cargoPolicy']): void {
   if (!Array.isArray(value)) {
     addIssue(issues, 'items', 'INVALID_ITEMS', 'Danh sách hàng hóa phải là một danh sách.');
     return;
@@ -294,7 +291,7 @@ function validateItems(value: unknown, accepted: RecordValue, issues: FormValida
     addIssue(issues, 'items', 'ITEM_LIMIT_EXCEEDED', `Form thử nghiệm giới hạn tối đa ${MAX_ITEMS} mặt hàng.`);
     return;
   }
-  value.forEach((item, index) => validateItem(item, index, accepted, issues));
+  value.forEach((item, index) => validateItem(item, index, accepted, issues, cargoPolicy));
 }
 
 function validateDeliveryTime(value: unknown, accepted: RecordValue, issues: FormValidationIssue[]): void {
@@ -322,7 +319,11 @@ function validateDeliveryTime(value: unknown, accepted: RecordValue, issues: For
   accepted.deliveryTime = { raw, normalized: detected ?? raw, date: date ?? null };
 }
 
-export function validateExpressForm(input: unknown): FormValidationResult {
+export function validateExpressForm(
+  input: unknown,
+  trustedAddressResolution?: Partial<Record<'pickup' | 'destination', ExpressAddressResolutionState>>,
+  options: ExpressFormValidationOptions = {},
+): FormValidationResult {
   const accepted: RecordValue = {};
   const rejected: FormValidationIssue[] = [];
   if (!isRecord(input)) {
@@ -334,15 +335,17 @@ export function validateExpressForm(input: unknown): FormValidationResult {
   }
 
   for (const field of ['pickup', 'destination'] as const) {
-    const result = validateAddress(input[field], field);
+    const result = validateAddress(input[field], field, trustedAddressResolution?.[field]);
     if (result.accepted) accepted[field] = result.accepted;
     if (result.issue) rejected.push(result.issue);
   }
 
-  validateItems(input.items, accepted, rejected);
+  validateItems(input.items, accepted, rejected, options.cargoPolicy ?? 'LEGACY');
   validateDeliveryTime(input.deliveryTime, accepted, rejected);
 
-  if (boundedString(input.notes, 1_000)) {
+  if (input.notes === undefined || input.notes === null) {
+    accepted.notes = '';
+  } else if (boundedString(input.notes, 1_000)) {
     accepted.notes = input.notes.trim();
   } else {
     addIssue(rejected, 'notes', 'INVALID_NOTES', 'Ghi chú phải là văn bản và không dài quá 1.000 ký tự.');

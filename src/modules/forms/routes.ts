@@ -226,7 +226,10 @@ formsRouter.post(
       addressResults.push(resolution);
       if (resolution.valueToSave) input[field] = resolution.valueToSave;
     }
-    const base = validateExpressForm(input);
+    const trustedAddressResolution = Object.fromEntries(
+      addressResults.map((item) => [item.field, item.state]),
+    ) as Partial<Record<'pickup' | 'destination', ExpressAddressResolutionState>>;
+    const base = validateExpressForm(input, trustedAddressResolution, { cargoPolicy: 'EXPRESS_BASIC' });
     const unresolved = addressResults.filter((item) => item.state.status !== 'RESOLVED').map((item) => item.state.issue).filter((issue): issue is NonNullable<typeof issue> => Boolean(issue));
     const rejected = [...base.rejected, ...unresolved];
     const seen = new Set<string>();

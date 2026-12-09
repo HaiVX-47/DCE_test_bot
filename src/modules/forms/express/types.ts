@@ -40,6 +40,8 @@ export interface FormValidationResult {
 export interface ExpressAddressResolutionState {
   rawAddress: string;
   normalizedAddress: string | null;
+  /** Province/city used by Pricing Engine; null means customer must clarify. */
+  city?: string | null;
   status: 'RESOLVED' | 'UNRESOLVED' | 'ERROR';
   source: string;
   reason?: string;

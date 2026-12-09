@@ -16,7 +16,7 @@ export type ExpressBasicContextState = {
   formSent: boolean;
   closed: boolean;
   intent: string | null;
-  draft: ExpressFormInput;
+  draft: ExpressFormInput & Partial<{ senderName: string | null; senderPhone: string | null; receiverName: string | null; receiverPhone: string | null }>;
   draftVersion: number;
   validation?: FormValidationResult;
   quoteHistory?: ExpressBasicQuoteView[];
@@ -42,12 +42,12 @@ export function ExpressBasicContextView({ state, syncState, mode, onReset }: Pro
     <header className="border-b border-violet-100 bg-violet-50/70 p-5">
       <p className="text-xs font-semibold uppercase tracking-widest text-violet-700">Khung ngữ cảnh {mode === 'ZALO' ? 'Zalo thật' : 'độc lập'}</p>
       <h2 className="mt-2 text-lg font-bold text-slate-900">Express Basic</h2>
-      <p className="mt-2 text-sm leading-relaxed text-slate-600">Gemini phân loại, trích xuất và hỏi phần còn thiếu. Rule Base kiểm tra dữ liệu. {mode === 'ZALO' ? 'Báo giá được đọc từ lịch sử của phiên chat.' : 'Báo giá bên dưới chỉ là mô phỏng cục bộ.'}</p>
+      <p className="mt-2 text-sm leading-relaxed text-slate-600">Gemini tư vấn và trích xuất thông tin trong cùng lượt. Rule Base kiểm tra dữ liệu, cập nhật draft và báo giá. {mode === 'ZALO' ? 'Báo giá được đọc từ lịch sử của phiên chat.' : 'Báo giá bên dưới chỉ là mô phỏng cục bộ.'}</p>
     </header>
     <div className="flex-1 space-y-4 overflow-y-auto p-5">
       <div className={'rounded-xl p-3 text-sm ' + (state.closed ? 'bg-slate-100 text-slate-700' : 'bg-emerald-50 text-emerald-800')}>
         <p className="font-semibold">Phiên: {state.closed ? 'Đã kết thúc' : 'Đang hoạt động'}</p>
-        <p className="mt-1 text-xs">Intent gần nhất: {state.intent || 'Chưa phân loại'} · Form: {state.formSent ? 'đã đề xuất' : 'chưa đề xuất'}</p>
+        <p className="mt-1 text-xs">Form: {state.formSent ? 'đã đề xuất' : 'chưa đề xuất'}</p>
         <p className="mt-1 text-xs">Draft v{state.draftVersion} · {syncState}</p>
       </div>
       <section className="space-y-2">
@@ -56,6 +56,11 @@ export function ExpressBasicContextView({ state, syncState, mode, onReset }: Pro
         <Field label="Địa chỉ giao hàng" value={show(draft?.destination)} />
         <Field label="Thời gian giao nhận" value={show(draft?.deliveryTime)} />
         <Field label="Ghi chú" value={show(draft?.notes)} />
+        <h3 className="pt-2 text-xs font-bold uppercase tracking-wide text-slate-500">Thông tin liên hệ</h3>
+        <Field label="Tên người gửi" value={show(draft?.senderName)} />
+        <Field label="Số điện thoại người gửi" value={show(draft?.senderPhone)} />
+        <Field label="Tên người nhận" value={show(draft?.receiverName)} />
+        <Field label="Số điện thoại người nhận" value={show(draft?.receiverPhone)} />
         <div className="space-y-2 rounded-xl border border-slate-200 p-3">
           <p className="text-xs font-semibold text-slate-600">Hàng hóa ({items.length})</p>
           {items.length ? items.map((item, index) => <div key={item.id || index} className="rounded-lg bg-slate-50 p-2 text-sm">

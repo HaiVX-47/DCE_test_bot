@@ -3,6 +3,7 @@ import { processExpressBasic } from './service';
 import { commitSessionChanges, getExperimentIdempotentResult, getExperimentSession, getOrCreateSession, isCurrentSession, replaceClosedSessionWithNewOrder, resetExperimentSession, storeExperimentIdempotentResult, withExperimentSessionLock, withSessionLock } from './session';
 import { getDraft, getDraftVersion } from './draft';
 import { buildPublicQuoteHistory, getCurrentValidation } from './pricing/service';
+import { ensureConversationControl, GEMINI_FAILURE_REPLY, pauseForGeminiFailure } from '../conversation/control';
 
 export const expressBasicRouter = Router();
 const EXPERIMENT_ID = /^[a-zA-Z0-9_-]{1,100}$/u;
@@ -65,7 +66,51 @@ expressBasicRouter.post('/api/express-basic/playground', async (req, res) => {
         if (cached) return cached;
       }
       const working = structuredClone(session);
+      ensureConversationControl(working);
+      if (working.isPaused) {
+        working.history.push({ role: 'user', content: value.message as string });
+        if (working.history.length > 40) working.history.splice(0, working.history.length - 40);
+        working.updatedAt = Date.now();
+        commitSessionChanges(session, working);
+        const pausedResult = {
+          architecture: 'EXPRESS_BASIC' as const,
+          intent: null,
+          reply: '',
+          formPath: null,
+          formSent: session.formSent,
+          closed: session.status === 'CLOSED',
+          paused: true,
+          suppressed: true,
+          draft: session.draft,
+          draftVersion: session.draftVersion,
+          validation: getCurrentValidation(session),
+          aiTrace: { source: 'rule' as const, reason: 'GEMINI_FAILURE_SESSION_LOCKED', architecture: 'EXPRESS_BASIC', replySource: 'RULE_BASE' as const, elapsedMs: 0, steps: [{ node: 'session_control', status: 'skip' as const, reason: 'GEMINI_FAILURE_SESSION_LOCKED', detail: { isPaused: true, pauseReason: working.pauseReason } }] },
+        };
+        if (messageId) storeExperimentIdempotentResult(experimentId, messageId, pausedResult);
+        console.info(`[EXPRESS_BASIC_WEB_PAUSED_SKIP] experiment=${experimentId} reason=${working.pauseReason}`);
+        return pausedResult;
+      }
       const processed = await processExpressBasic(working, value.message as string);
+      if (processed.geminiFailureCode) {
+        working.history.push({ role: 'user', content: value.message as string });
+        if (working.history.length > 40) working.history.splice(0, working.history.length - 40);
+        const delivery = await pauseForGeminiFailure(working, () => {
+          working.updatedAt = Date.now();
+          commitSessionChanges(session, working);
+        }, async () => true);
+        processed.aiTrace?.steps.push({ node: 'session_pause', status: delivery.pauseCreated ? 'ok' : 'skip', reason: 'GEMINI_FAILURE', detail: { isPaused: working.isPaused, pauseReason: working.pauseReason, pausedAt: working.pausedAt, scope: 'WEB_TEST_SESSION' } });
+        processed.aiTrace?.steps.push({ node: 'gemini_failure_fallback', status: delivery.sent ? 'ok' : 'error', reason: delivery.sent ? 'FALLBACK_RETURNED_TO_WEB_TEST' : delivery.pauseCreated ? 'FALLBACK_DELIVERY_FAILED' : 'FALLBACK_ALREADY_CLAIMED', detail: { deliveryStatus: delivery.sent ? 'RETURNED' : 'NOT_RETURNED', messageLength: GEMINI_FAILURE_REPLY.length } });
+        if (delivery.sent) working.history.push({ role: 'model', content: GEMINI_FAILURE_REPLY });
+        if (working.history.length > 40) working.history.splice(0, working.history.length - 40);
+        working.updatedAt = Date.now();
+        commitSessionChanges(session, working);
+        processed.reply = delivery.sent ? GEMINI_FAILURE_REPLY : '';
+        processed.paused = true;
+        processed.suppressed = !delivery.sent;
+        console.warn(`[EXPRESS_BASIC_WEB_GEMINI_FAILURE] experiment=${experimentId} code=${processed.geminiFailureCode} fallback=${delivery.sent ? 'RETURNED' : 'NOT_RETURNED'}`);
+        if (messageId) storeExperimentIdempotentResult(experimentId, messageId, processed);
+        return processed;
+      }
       if (processed.newOrder) replaceClosedSessionWithNewOrder(session, working);
       else commitSessionChanges(session, working);
       if (messageId) storeExperimentIdempotentResult(experimentId, messageId, processed);

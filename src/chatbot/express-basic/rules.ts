@@ -1,7 +1,5 @@
 import { isIP } from 'node:net';
 
-export { INTENT_PRIORITY, resolveIntentPriority } from './intent-priority';
-
 export const EXPRESS_REPLIES = {
   greeting: 'Xin chào anh/chị! Em có thể hỗ trợ gì cho mình về dịch vụ chuyển phát nhanh ạ?',
   serviceRequest: 'Dạ, anh/chị vui lòng cung cấp thông tin vận chuyển để em hỗ trợ báo giá ạ.',

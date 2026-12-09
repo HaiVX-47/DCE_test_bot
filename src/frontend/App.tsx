@@ -281,21 +281,15 @@ export default function App() {
         })();
       setExpressBasicView((previous) => ({ formSent: Boolean(data.formSent), closed: Boolean(data.closed), intent: data.intent || null, draft: data.draft || previous.draft, draftVersion: Number.isInteger(data.draftVersion) ? data.draftVersion : previous.draftVersion, validation: data.validation, quoteHistory: data.quote ? [...(previous.quoteHistory || []).filter((quote) => quote.quoteVersion !== data.quote.quoteVersion), data.quote] : previous.quoteHistory }));
       if (data.paused && !data.reply) return;
-      if (data.suppressed) return;
+      if (data.suppressed || typeof data.reply !== 'string' || !data.reply.trim()) return;
       setExperimentMessages(previous => [...previous, {
-        id: Number.isInteger(data.quoteVersion) ? `main-test-quote-${experimentId}-${data.quoteVersion}` : `experiment-bot-${Date.now()}`, sender: 'bot', text: data.reply || 'Bot chưa tạo được phản hồi.',
+        id: Number.isInteger(data.quoteVersion) ? `main-test-quote-${experimentId}-${data.quoteVersion}` : `experiment-bot-${Date.now()}`, sender: 'bot', text: data.reply,
         timestamp: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }),
         aiTrace: data.aiTrace, replyToId: userMsg.id, ...(typeof data.formPath === 'string' && /^\/form\/express\?t=[a-f0-9]{64}$/u.test(data.formPath) ? { formPath: data.formPath } : {}),
       }]);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      setExperimentMessages(previous => [...previous, {
-        id: `experiment-error-${Date.now()}`, sender: 'bot',
-        text: `Không thể kết nối chatbot thử nghiệm. ${message}`,
-        timestamp: new Date().toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' }), replyToId: userMsg.id,
-        aiTrace: { source: 'error', reason: 'EXPERIMENT_CHAT_REQUEST_FAILED', elapsedMs: 0,
-          steps: [{ node: 'web_request', status: 'error', reason: 'EXPERIMENT_CHAT_REQUEST_FAILED' }] },
-      }]);
+      console.error('[Express Basic Playground] Request failed:', message);
     } finally { setIsExperimentLoading(false); }
   };
 

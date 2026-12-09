@@ -9,6 +9,7 @@ export const sendExpressPreview: typeof sendZaloOAReplyWithMeta = (userId, text)
 export const sendWorkflowReply: typeof sendZaloOAReply = (userId, text) => sendZaloOAReply(userId, text, 'AI_REPLY');
 export const sendClosingReply: typeof sendZaloOAReply = (userId, text) => sendZaloOAReply(userId, text, 'AI_REPLY');
 export const sendOpsHandoverNotice: typeof sendZaloOAReplyWithMeta = (userId, text) => sendZaloOAReplyWithMeta(userId, text);
+export const sendOpsShippingNotice: typeof sendZaloOAReplyWithMeta = (userId, text) => sendZaloOAReplyWithMeta(userId, text, 'BUSINESS_NOTIFICATION');
 export const sendPauseNotice: typeof sendZaloOAReply = (userId, text) => sendZaloOAReply(userId, text, 'AI_PAUSE_NOTICE');
 export const sendChatbotReply: typeof sendZaloOAReply = (userId, text) => sendZaloOAReply(userId, text, 'AI_REPLY');
 export const sendNegotiationNotice: typeof sendZaloOAReply = (userId, text) => sendZaloOAReply(userId, text, 'AI_REPLY');

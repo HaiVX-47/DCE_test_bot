@@ -11,13 +11,14 @@ import { handlePartnerZaloMessage } from './orchestrator';
 import { logZaloEvent } from '../../modules/zalo/events';
 import { recordCrmInteraction } from '../../modules/customer/service';
 import { randomUUID } from 'node:crypto';
-import { applySpamAssessment, ensureConversationControl, getPauseReason, MAX_CONSECUTIVE_SPAM, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, recordCustomerMessage, withKeyedSerialLock } from './control';
+import { applySpamAssessment, ensureConversationControl, GEMINI_FAILURE_REPLY, getPauseReason, MAX_CONSECUTIVE_SPAM, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, pauseForGeminiFailure, recordCustomerMessage, withKeyedSerialLock } from './control';
 import { conversationLocks, getConversationGeneration } from './locks';
 import { processExpressBasic } from '../express-basic/service';
 import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, replaceClosedSessionWithNewOrder, resetZaloSession, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { expressDraftToCrmInfo } from '../express-basic/crm-adapter';
 import { routeTestMessage } from './test-controller';
+import type { AITrace } from '../../shared/types';
 
 const processedInboundZaloMessages = new Map<string, number>();
 const INBOUND_ZALO_DEDUPE_TTL_MS = 24 * 60 * 60 * 1000;
@@ -43,7 +44,11 @@ function isDuplicateInboundZaloMessage(userId: string, rawMessageId: unknown): b
   return false;
 }
 
-export async function handleZaloConversationEvent(payload: any, auth: { authenticated?: boolean } = {}): Promise<void> {
+export async function handleZaloConversationEvent(
+  payload: any,
+  auth: { authenticated?: boolean } = {},
+  dependencies: { processExpressBasic?: typeof processExpressBasic; sendPauseNotice?: typeof sendPauseNotice } = {},
+): Promise<void> {
   const { event_name, user_id_by_app, sender, recipient, message } = payload || {};
   const eventSource = classifyZaloEvent(payload);
   if (eventSource === 'OA_ADMIN') {
@@ -220,6 +225,24 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
         return;
       }
 
+      // GEMINI_FAILURE and other terminal session pauses suppress every
+      // automated customer response, including partner/order command handlers.
+      if (session.isPaused) {
+        const pausedMessage = recordCustomerMessage(session, messageId);
+        if (pausedMessage.duplicate) return;
+        session.lastActive = now;
+        session.lastCustomerMessageAt = now;
+        session.idleFollowUpSent = true;
+        session.history.push({ role: 'user', content: userText });
+        expressSession.history.push({ role: 'user', content: userText });
+        expressSession.updatedAt = now;
+        session.currentInfo = expressDraftToCrmInfo(expressSession.draft);
+        await recordCrmInteraction(userId, 'user', userText, session.currentInfo, undefined, session.sessionId);
+        saveSessionsCache();
+        console.info(`[CHAT_PAUSED_SKIP] customer=${userId} message_id=${messageId || 'none'} reason=${session.pauseReason}`);
+        return;
+      }
+
       // 3. PHIÊN CHAT CỐ ĐỊNH 24H CHO KHÁCH HÀNG ZALO OA; khách chọn nhóm rồi chọn nhánh con
       const isResetOrder = /^(?:tạo\s*đơn\s*mới|đơn\s*mới|làm\s*lại|reset)\b/i.test(trimmed);
       if (!await generationStillCurrent('BEFORE_AI')) return;
@@ -242,14 +265,6 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
       }
       const countResult = recordCustomerMessage(session, messageId);
       if (countResult.duplicate) return;
-      if (session.isPaused) {
-        session.lastActive = now; session.lastCustomerMessageAt = now;
-        session.history.push({ role: 'user', content: userText });
-        await recordCrmInteraction(userId, 'user', userText, session.currentInfo, undefined, session.sessionId);
-        saveSessionsCache();
-        console.info(`[CHAT_PAUSED_SKIP] customer=${userId} message_id=${messageId || 'none'} reason=${session.pauseReason}`);
-        return;
-      }
       if (!countResult.counted) return;
       saveSessionsCache();
 
@@ -288,13 +303,64 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
 
         const historyLength = expressSession.history.length;
         const working = structuredClone(expressSession);
-        const result = await processExpressBasic(working, userText, undefined, {
+        const result = await (dependencies.processExpressBasic || processExpressBasic)(working, userText, undefined, {
           channel: 'ZALO',
           deferTokenRegistry: true,
           shouldContinue: () => generationStillCurrent('EXPRESS_BASIC_IN_FLIGHT'),
         });
+        // The Ops send is an external side effect. Preserve its one-shot marker
+        // even if a generation/handover guard discards the rest of this turn.
+        if (working.opsNotification && !expressSession.opsNotification) {
+          expressSession.opsNotification = working.opsNotification;
+          saveSessionsCache();
+        }
         if (result.suppressed || !await generationStillCurrent('AFTER_EXPRESS_BASIC')) {
           console.info(`[Express Basic Zalo] Result discarded session=${expressSession.sessionId} reason=HUMAN_HANDOVER_OR_SESSION_SUPERSEDED`);
+          return;
+        }
+
+        if (result.geminiFailureCode) {
+          if (!await generationStillCurrent('BEFORE_GEMINI_FAILURE_PAUSE')) {
+            console.info(`[GEMINI_FAILURE_PAUSE_SKIPPED] customer=${userId} reason=HUMAN_HANDOVER_ACTIVE`);
+            return;
+          }
+          // Commit any fields accepted by Rule Base before Gemini's later response failed.
+          working.history = result.newOrder ? [] : working.history.slice(0, historyLength);
+          working.history.push({ role: 'user', content: userText });
+          working.updatedAt = Date.now();
+          if (result.newOrder && expressSession.status === 'CLOSED') expressSession = replaceClosedSessionWithNewOrder(expressSession, working);
+          else commitSessionChanges(expressSession, working);
+          session.history.push({ role: 'user', content: userText });
+          session.currentInfo = expressDraftToCrmInfo(expressSession.draft);
+          session.lastActive = Date.now();
+          session.idleFollowUpSent = true;
+          await recordCrmInteraction(userId, 'user', userText, session.currentInfo, undefined, session.sessionId);
+
+          const aiTrace: AITrace = result.aiTrace || { source: 'error', reason: 'GEMINI_FAILURE', elapsedMs: 0, steps: [] };
+          aiTrace.steps ||= [];
+          const delivery = await pauseForGeminiFailure(session, () => {
+            aiTrace.steps.push({ node: 'session_pause', status: 'ok', reason: 'GEMINI_FAILURE', detail: { isPaused: session.isPaused, pauseReason: session.pauseReason, pausedAt: session.pausedAt, fallbackAttempted: true, scope: 'FIXED_24H_SESSION' } });
+            saveSessionsCache();
+          }, async () => {
+            if (!await generationStillCurrent('BEFORE_GEMINI_FAILURE_FALLBACK')) return false;
+            return (dependencies.sendPauseNotice || sendPauseNotice)(userId, GEMINI_FAILURE_REPLY);
+          });
+          const sent = delivery.sent;
+          if (!delivery.pauseCreated) aiTrace.steps.push({ node: 'session_pause', status: 'skip', reason: 'SESSION_ALREADY_PAUSED', detail: { pauseReason: session.pauseReason } });
+          aiTrace.steps.push({ node: 'gemini_failure_fallback', status: sent ? 'ok' : 'error', reason: sent ? 'FALLBACK_SENT' : delivery.pauseCreated ? 'FALLBACK_SEND_FAILED_OR_GUARD_BLOCKED' : 'FALLBACK_ALREADY_CLAIMED', detail: { deliveryStatus: sent ? 'SENT' : 'NOT_SENT', pauseReason: session.pauseReason, messageLength: GEMINI_FAILURE_REPLY.length } });
+          if (sent) {
+            expressSession.history.push({ role: 'model', content: GEMINI_FAILURE_REPLY });
+            if (expressSession.history.length > 40) expressSession.history.splice(0, expressSession.history.length - 40);
+            expressSession.updatedAt = Date.now();
+            session.history.push({ role: 'model', content: GEMINI_FAILURE_REPLY });
+            session.lastBotMessageAt = Date.now();
+            saveSessionsCache();
+            await recordCrmInteraction(userId, 'bot', GEMINI_FAILURE_REPLY, session.currentInfo, 'ShipBot AI (Gemini failure handover)', session.sessionId, aiTrace);
+          } else {
+            logZaloEvent('error', `[GEMINI_FAILURE_FALLBACK] customer=${userId} code=${result.geminiFailureCode} delivery=NOT_SENT; session remains paused`);
+          }
+          if (messageId) storeIdempotentResult(expressSession.sessionId, messageId, { ...result, reply: sent ? GEMINI_FAILURE_REPLY : '', suppressed: !sent });
+          console.warn(`[GEMINI_FAILURE_PAUSED] customer=${userId} code=${result.geminiFailureCode} fallback_sent=${sent}`);
           return;
         }
 
@@ -317,6 +383,9 @@ export async function handleZaloConversationEvent(payload: any, auth: { authenti
         const committed = pauseReason && spam.isSpam
           ? structuredClone(expressSession)
           : working;
+        // Ops delivery is an external side effect performed by Express Basic.
+        // Preserve its idempotency marker even if anti-spam discards the draft.
+        if (working.opsNotification) committed.opsNotification = working.opsNotification;
         committed.history = result.newOrder ? [] : committed.history.slice(0, historyLength);
         committed.history.push({ role: 'user', content: userText });
         committed.updatedAt = Date.now();

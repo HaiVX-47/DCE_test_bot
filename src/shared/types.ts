@@ -26,6 +26,8 @@ export interface Dimensions {
 export interface CargoItem { name: string; weight: string; weightKg: number; category?: string }
 export interface CargoInfo {
   items?: CargoItem[]; // multiple types in one shipment; aggregate fields stay compatible
+  /** Total volume across Express Basic cargo groups, in cm³. */
+  totalVolumeCm3?: number;
   name: string;
   weight: string;
   weightKg: number | null;
@@ -72,7 +74,7 @@ export interface AITrace {
   steps: AITraceStep[];
   architecture?: string;
   intent?: string;
-  replySource?: 'RULE_BASE' | 'GEMINI' | 'RULE_FALLBACK';
+  replySource?: 'RULE_BASE' | 'GEMINI' | 'RULE_FALLBACK' | 'RULE_BASE_AND_GEMINI';
   thinkingLevel?: string;
   thoughtsTokenCount?: number | null;
   promptTokenCount?: number | null;

@@ -1,20 +1,47 @@
-import type { ExpressFormDimensions, ExpressFormInput, ExpressFormItem, FormValidationResult, WeightUnit } from '../../modules/forms/express/types';
+import type { ExpressFormDimensions, ExpressFormInput, ExpressFormItem, FormValidationResult, WeightUnit, FormValidationIssue } from '../../modules/forms/express/types';
 import type { AITrace } from '../../shared/types';
-import { INTENT_PRIORITY, type ExpressBasicIntent } from './intent-priority';
 import type { PublicQuoteRecord, QuoteRecord } from './pricing/types';
 
-export const EXPRESS_BASIC_INTENTS = INTENT_PRIORITY;
-export type { ExpressBasicIntent };
+/** Legacy response field retained for API compatibility; unified processing never classifies intent. */
+export type ExpressBasicIntent = 'GREETING' | 'SERVICE_REQUEST' | 'PROVIDE_INFO' | 'INQUIRY' | 'SUPPORT' | 'STOP' | 'UNKNOWN';
+export interface ExpressBasicDraft extends ExpressFormInput {
+  senderName: string | null;
+  senderPhone: string | null;
+  receiverName: string | null;
+  receiverPhone: string | null;
+}
 export type ExpressBasicExtractedItem = Partial<Omit<ExpressFormItem, 'dimensions'>> & {
   name: string;
   dimensions?: Partial<ExpressFormDimensions> | null;
 };
 export interface ExpressBasicAnalysis {
-  intent: ExpressBasicIntent;
-  matchedIntents: ExpressBasicIntent[];
-  reason: string;
-  reply: string;
+  fields: {
+    pickup: string | null;
+    destination: string | null;
+    items: Array<{
+      operationId: string;
+      operation: 'ADD' | 'UPDATE' | 'REMOVE';
+      id: string | null;
+      name: string | null;
+      quantity: number | null;
+      weight: number | null;
+      weightUnit: WeightUnit | null;
+      dimensions: ExpressFormDimensions | null;
+    }> | null;
+    deliveryTime: string | null;
+    senderName: string | null;
+    senderPhone: string | null;
+    receiverName: string | null;
+    receiverPhone: string | null;
+    notes: string | null;
+  };
+  unresolvedFields: string[];
+  requestQuote: boolean;
+  stopRequested: boolean;
   spamAssessment: { isSpam: boolean; reason: string };
+  reply: string;
+  /** Runtime-only diagnostics. This property is never part of Gemini's JSON schema. */
+  ignoredFields?: Array<{ field: string; code: string; message: string }>;
 }
 export type ExpressSessionOwner =
   | { channel: 'WEB_TEST'; experimentId: string }
@@ -30,6 +57,11 @@ export type ExpressSessionOwner =
       testExpiresAt?: number;
     };
 export type QuoteDeliveryStatus = 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | 'SUPPRESSED' | 'UNKNOWN';
+export interface ExpressBasicOpsNotificationState {
+  status: 'SENDING' | 'SENT' | 'FAILED';
+  updatedAt: number;
+  reason?: string;
+}
 export interface ExpressBasicSession {
   sessionId: string;
   owner: ExpressSessionOwner;
@@ -39,11 +71,17 @@ export interface ExpressBasicSession {
   formToken: string | null;
   draftVersion: number;
   status: 'ACTIVE' | 'CLOSED';
-  draft: ExpressFormInput;
+  /** Used by the isolated Web Test playground after a Gemini failure. */
+  isPaused?: boolean;
+  pauseReason?: import('../conversation/control').PauseReason | null;
+  pausedAt?: string | null;
+  draft: ExpressBasicDraft;
   history: Array<{ role: 'user' | 'model'; content: string }>;
   quoteHistory: QuoteRecord[];
-  pendingUpdateIssues: import('../../modules/forms/express/types').FormValidationIssue[];
+  pendingUpdateIssues: FormValidationIssue[];
   quoteDelivery: Record<string, QuoteDeliveryStatus>;
+  /** One-time Ops notification for this shipping request. */
+  opsNotification?: ExpressBasicOpsNotificationState;
   createdAt: number;
   updatedAt: number;
   lastIntent?: ExpressBasicIntent;
@@ -58,7 +96,9 @@ export interface ExpressBasicResponse {
   closed: boolean;
   newOrder?: boolean;
   suppressed?: boolean;
-  draft: ExpressFormInput;
+  paused?: boolean;
+  geminiFailureCode?: string;
+  draft: ExpressBasicDraft;
   draftVersion: number;
   validation?: FormValidationResult;
   quoteVersion?: number;

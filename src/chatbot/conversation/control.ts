@@ -3,9 +3,10 @@ import { chatbotAI } from '../../config/chatbot-ai';
 export const MAX_CONSECUTIVE_SPAM = chatbotAI.conversationControl.maxConsecutiveSpam;
 export const MAX_CUSTOMER_MESSAGES = chatbotAI.conversationControl.maxCustomerMessages;
 export const PAUSE_SUPPORT_REPLY = 'Dạ, hiện em chưa thể tiếp tục hỗ trợ yêu cầu này. Anh/chị vui lòng liên hệ nhân viên hỗ trợ Đi Chung qua số 0934691766 để được hỗ trợ thêm ạ.';
+export const GEMINI_FAILURE_REPLY = `Dạ, anh/chị vui lòng cung cấp giúp em 4 thông tin sau:\n\n1. Địa chỉ lấy hàng.\n2. Địa chỉ giao hàng.\n3. Thông tin hàng hóa (loại hàng, số lượng, cân nặng, kích thước nếu có).\n4. Thời gian giao nhận mong muốn.\n\nNhân viên Đi Chung sẽ tiếp nhận và hỗ trợ anh/chị ạ.`;
 
 export type SpamAssessment = { isSpam: boolean; reason: string };
-export type PauseReason = 'CONSECUTIVE_SPAM_LIMIT' | 'MESSAGE_LIMIT_REACHED';
+export type PauseReason = 'CONSECUTIVE_SPAM_LIMIT' | 'MESSAGE_LIMIT_REACHED' | 'GEMINI_FAILURE';
 
 export function ensureConversationControl(session: any) {
   if (!Number.isFinite(session.customerMessageCount) || session.customerMessageCount < 0) session.customerMessageCount = 0;
@@ -58,6 +59,26 @@ export function pauseConversation(session: any, reason: PauseReason, at = new Da
   session.pauseReason = reason;
   session.pausedAt = at;
   return true;
+}
+
+/** Atomically claims the one Gemini-failure notice before persistence and delivery. */
+export async function pauseForGeminiFailure(
+  session: any,
+  persistLocked: () => void | Promise<void>,
+  sendNotice: () => Promise<boolean>,
+): Promise<{ pauseCreated: boolean; sent: boolean }> {
+  const pauseCreated = pauseConversation(session, 'GEMINI_FAILURE');
+  if (!pauseCreated) return { pauseCreated: false, sent: false };
+  try {
+    await persistLocked();
+  } catch {
+    return { pauseCreated: true, sent: false };
+  }
+  try {
+    return { pauseCreated: true, sent: await sendNotice() };
+  } catch {
+    return { pauseCreated: true, sent: false };
+  }
 }
 
 export function withKeyedSerialLock<T>(locks: Map<string, Promise<void>>, key: string, work: () => Promise<T>): Promise<T> {

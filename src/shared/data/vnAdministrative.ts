@@ -223,6 +223,60 @@ export const VN_DISTRICTS: DistrictCenter[] = [
   { name: 'Thành phố Đà Lạt', province: 'Lâm Đồng', centerWard: 'Phường 1', aliases: ['đà lạt', 'da lat', 'tp đà lạt'] },
 ];
 
+export interface ProvinceResolution {
+  city: string | null;
+  source: 'EXPLICIT_PROVINCE' | 'LOCAL_ADMIN_NAME' | 'UNRESOLVED' | 'AMBIGUOUS';
+  candidates: string[];
+}
+
+function containsLocationToken(text: string, value: string): boolean {
+  const haystack = removeVietnameseDiacritics(text).replace(/\s+/gu, ' ').trim();
+  const needle = removeVietnameseDiacritics(value).replace(/\s+/gu, ' ').trim();
+  if (!needle) return false;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&').replace(/\s+/gu, '\\s+');
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'u').test(haystack);
+}
+
+/**
+ * Resolve only a province/city with direct evidence. This deliberately does
+ * not use district center wards or neighborhood/street aliases as a proxy for
+ * the customer's exact location.
+ */
+export function resolveProvinceFromAddress(rawAddress: string): ProvinceResolution {
+  const text = typeof rawAddress === 'string' ? rawAddress.trim() : '';
+  if (!text) return { city: null, source: 'UNRESOLVED', candidates: [] };
+
+  const explicitMatches = VN_PROVINCES
+    .filter((province) => province.aliases.some((alias) => {
+      const compactLength = removeVietnameseDiacritics(alias).replace(/[^a-z0-9]/gu, '').length;
+      if (compactLength < 4) return false;
+      return containsLocationToken(text, alias);
+    }))
+    .map((province) => province.standardName);
+  const explicit = [...new Set(explicitMatches)];
+  if (explicit.length === 1) {
+    return { city: explicit[0], source: 'EXPLICIT_PROVINCE', candidates: explicit };
+  }
+  if (explicit.length > 1) {
+    return { city: null, source: 'AMBIGUOUS', candidates: explicit };
+  }
+
+  // Match full administrative names only. Curated aliases include popular
+  // roads and neighborhoods, so they are not strong enough to identify a city.
+  const adminMatches = VN_DISTRICTS
+    .filter((district) => containsLocationToken(text, district.name))
+    .map((district) => district.province);
+  const admin = [...new Set(adminMatches)];
+  if (admin.length === 1) {
+    return { city: admin[0], source: 'LOCAL_ADMIN_NAME', candidates: admin };
+  }
+  if (admin.length > 1) {
+    return { city: null, source: 'AMBIGUOUS', candidates: admin };
+  }
+
+  return { city: null, source: 'UNRESOLVED', candidates: [] };
+}
+
 // Coordinate bounding boxes for reverse geocoding GPS coordinates (Lat, Lng) to standard addresses
 export interface GeoCoordinateArea {
   minLat: number;

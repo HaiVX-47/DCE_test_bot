@@ -6,8 +6,7 @@ import test from 'node:test';
 import { formsRouter } from '../src/modules/forms/routes';
 import { expressBasicRouter } from '../src/chatbot/express-basic/routes';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
-import { EXPRESS_FORM_PATH } from '../src/chatbot/express-basic/rules';
-import { clearExpressBasicSessionsForTests, ensureFormToken, getOrCreateSession, getOrCreateZaloSession, getSessionByFormToken } from '../src/chatbot/express-basic/session';
+import { clearExpressBasicSessionsForTests, ensureFormToken, getOrCreateSession, getOrCreateZaloSession, getSessionByFormToken, invalidateFormToken } from '../src/chatbot/express-basic/session';
 import { updateDraft } from '../src/chatbot/express-basic/draft';
 import { clearTestSessionsForTests, getTestSessionById, startTestSession } from '../src/chatbot/conversation/test-session';
 import type { ExpressBasicAnalysis } from '../src/chatbot/express-basic/types';
@@ -116,11 +115,11 @@ test('chat updates the same draft with stable item identity and the form reads i
   session.formSent = true;
   const token = ensureFormToken(session);
   const addChatItem: ExpressBasicAnalysis = {
-    intent: 'PROVIDE_INFO', matchedIntents: ['PROVIDE_INFO'], reason: 'mock', reply: '', spamAssessment: { isSpam: false, reason: 'provides shipping information' },
+    fields: { pickup: null, destination: null, deliveryTime: null, senderName: null, senderPhone: null, receiverName: null, receiverPhone: null, notes: null, items: [{ operationId: 'add-book', operation: 'ADD', id: null, name: 'Sách', quantity: 1, weight: 2, weightUnit: 'kg', dimensions: null }] },
+    unresolvedFields: [], requestQuote: false, stopRequested: false, reply: '', spamAssessment: { isSpam: false, reason: 'provides shipping information' },
   };
   const result = await processExpressBasic(session, '2 kg sách', async (_system, input) => {
     if ((input as any).message) return { value: addChatItem, detail: {} };
-    if ((input as any).mode === 'EXTRACT') return { value: { status: 'DONE', fields: { pickup: null, destination: null, items: [{ operationId: 'add-book', operation: 'ADD', id: null, name: 'Sách', quantity: 1, weight: 2, weightUnit: 'kg', dimensions: null }], deliveryTime: null, notes: null }, unresolvedFields: [] }, detail: {} };
     return { value: { reply: 'Vui lòng bổ sung thông tin còn thiếu.' }, detail: {} };
   });
   assert.equal(result.draftVersion, 1);
@@ -154,7 +153,7 @@ test('same-version concurrent form patches serialize, with one writer receiving 
   clearExpressBasicSessionsForTests();
 });
 
-test('invalid partial fields never erase valid draft data while valid sibling fields still save', () => {
+test('city-only address can replace a detailed address while invalid sibling fields remain rejected', () => {
   clearExpressBasicSessionsForTests();
   const session = getOrCreateSession('form-sync-invalid');
   session.draft.pickup = '293 phố Vọng, Hà Nội';
@@ -164,7 +163,8 @@ test('invalid partial fields never erase valid draft data while valid sibling fi
     destination: '123 Lạch Tray, Hải Phòng',
     items: [{ id: 'goods-1', weight: -5, weightUnit: 'kg' }],
   }, 'FORM');
-  assert.equal(result.draft.pickup, '293 phố Vọng, Hà Nội');
+  assert.equal(result.draft.pickup, 'Hà Nội');
+  assert.equal(result.validation.rejected.some((issue) => issue.field === 'pickup'), false);
   assert.equal(result.draft.destination, '123 Lạch Tray, Hải Phòng');
   assert.equal(result.draft.items[0].weight, 2);
   assert.ok(result.rejectedFields.some((issue) => issue.field === 'items[goods-1].weight'));
@@ -196,25 +196,15 @@ test('form retains an unresolvable changed address as a reference and blocks sta
   clearExpressBasicSessionsForTests();
 });
 
-test('service request reuses its per-session token; STOP and reset invalidate it', async () => {
+test('Form token remains session-scoped; stop/reset invalidate it', async () => {
   clearExpressBasicSessionsForTests();
   const session = getOrCreateSession('form-lifecycle');
-  const call: ModelCall = async (_system, input) => {
-    if ((input as any).message !== undefined) {
-      const message = (input as { message: string }).message;
-      const intent = message === 'stop' ? 'STOP' : 'SERVICE_REQUEST';
-      return { value: { intent, matchedIntents: [intent], reason: 'mock', reply: '', spamAssessment: { isSpam: false, reason: 'normal request' } }, detail: {} };
-    }
-    return { value: { reply: 'Vui lòng bổ sung thông tin.' }, detail: {} };
-  };
-  const first = await processExpressBasic(session, 'send', call);
-  assert.match(first.formPath || '', new RegExp(`^${EXPRESS_FORM_PATH.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}\\?t=[a-f0-9]{64}$`, 'u'));
+  const firstToken = ensureFormToken(session);
+  assert.match(firstToken, /^[a-f0-9]{64}$/u);
+  assert.equal(ensureFormToken(session), firstToken);
   const token = session.formToken;
   assert.ok(token);
-  const repeated = await processExpressBasic(session, 'send again', call);
-  assert.equal(repeated.formPath, null);
-  assert.equal(session.formToken, token);
-  await processExpressBasic(session, 'stop', call);
+  invalidateFormToken(session);
   assert.equal(session.formToken, null);
   assert.equal(getSessionByFormToken(token), undefined);
   const reset = getOrCreateSession('form-reset');

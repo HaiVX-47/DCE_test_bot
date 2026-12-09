@@ -12,7 +12,7 @@ const completePatch = (id = 'form-fruit') => ({
   deliveryTime: '10h sáng mai',
   notes: '',
   removedItemIds: [],
-  items: [{ id, name: 'Hoa quả', weight: 7, weightUnit: 'kg', dimensions: null }],
+  items: [{ id, name: 'Hoa quả', quantity: 1, weight: 7, weightUnit: 'kg', dimensions: null }],
 });
 
 test('first Form save with empty removedItemIds validates and can create quote', () => {
@@ -75,8 +75,8 @@ test('successful Form removal clears only the removed item pending issues and re
   clearExpressBasicSessionsForTests();
   const session = getOrCreateSession('form-removal-clears-pending');
   updateDraft(session, { ...completePatch('remove-me'), items: [
-    { id: 'remove-me', name: 'Hoa quả', weight: 7, weightUnit: 'kg', dimensions: null },
-    { id: 'keep-me', name: 'Giấy tờ', weight: 1, weightUnit: 'kg', dimensions: null },
+    { id: 'remove-me', name: 'Hoa quả', quantity: 1, weight: 7, weightUnit: 'kg', dimensions: null },
+    { id: 'keep-me', name: 'Giấy tờ', quantity: 1, weight: 1, weightUnit: 'kg', dimensions: null },
   ] }, 'FORM');
   const pending: FormValidationIssue[] = [
     { field: 'removedItemIds', code: 'LAST_ITEM_REQUIRED', message: 'legacy false removal issue' },
@@ -87,7 +87,7 @@ test('successful Form removal clears only the removed item pending issues and re
   rememberPendingUpdateIssues(session, pending);
   const result = updateDraft(session, { removedItemIds: ['remove-me'] }, 'FORM');
   clearResolvedPendingUpdateIssues(session, result.acceptedFields);
-  assert.deepEqual(session.pendingUpdateIssues.map((issue) => issue.field).sort(), ['destination', 'items[keep-me].name']);
+  assert.deepEqual(session.pendingUpdateIssues.map((issue) => issue.field).sort(), ['destination']);
   assert.deepEqual(session.draft.items.map((item) => item.id), ['keep-me']);
   assert.equal(getCurrentValidation(session).status, 'NEED_CLARIFICATION');
   clearExpressBasicSessionsForTests();

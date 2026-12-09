@@ -3,7 +3,7 @@ import { safeDetail } from '../../chains/trace';
 import type { AITraceStep } from '../../../shared/types';
 import { calculateDCExpressPriceFromShippingInfo } from '../../../modules/pricing/engine';
 import { pricingState } from '../../../modules/pricing/state';
-import { validateExpressDraft } from '../draft';
+import { isCompletenessBlockingIssue, validateExpressDraft } from '../draft';
 import type { ExpressBasicSession } from '../types';
 import { adaptExpressDraftToPricing } from './adapter';
 import { buildQuoteReply } from './replies';
@@ -11,6 +11,17 @@ import type { PublicQuoteRecord, QuoteCalculationInput, QuoteCalculationOutcome,
 
 const hashPricingContext = () => createHash('sha256').update(JSON.stringify(pricingState.activeStandardRoutes)).digest('hex');
 const quoteIsUnexpired = (quote: QuoteRecord, now = Date.now()) => quote.expiresAt === null || quote.expiresAt > now;
+function pricingFields(draft: ExpressBasicSession['draft']) {
+  return {
+    pickup: draft.pickup,
+    destination: draft.destination,
+    deliveryTime: draft.deliveryTime,
+    items: draft.items,
+  };
+}
+function samePricingFields(left: ExpressBasicSession['draft'], right: ExpressBasicSession['draft']): boolean {
+  return JSON.stringify(pricingFields(left)) === JSON.stringify(pricingFields(right));
+}
 const mergeIssues = (issues: QuoteCalculationOutcome['validation']['rejected'], pending: ExpressBasicSession['pendingUpdateIssues']) => {
   const seen = new Set<string>();
   return [...issues, ...(pending || [])].filter((issue) => {
@@ -23,16 +34,17 @@ const mergeIssues = (issues: QuoteCalculationOutcome['validation']['rejected'], 
 
 export function getCurrentValidation(session: ExpressBasicSession) {
   const base = validateExpressDraft(session.draft);
-  const rejected = mergeIssues(base.rejected, session.pendingUpdateIssues || []);
+  const blockingPending = (session.pendingUpdateIssues || []).filter((issue) => isCompletenessBlockingIssue(issue, session.draft));
+  const rejected = mergeIssues(base.rejected, blockingPending);
   return { status: rejected.length ? 'NEED_CLARIFICATION' as const : 'VALID' as const, accepted: base.accepted, rejected };
 }
 
 export function getValidCurrentQuote(session: ExpressBasicSession, now = Date.now()): QuoteRecord | null {
-  if (session.status !== 'ACTIVE' || (session.pendingUpdateIssues || []).length) return null;
+  if (session.status !== 'ACTIVE') return null;
   const validation = getCurrentValidation(session);
   const quote = session.quoteHistory.at(-1);
   if (validation.status !== 'VALID' || !quote || quote.status !== 'SUCCESS') return null;
-  if (quote.draftVersion !== session.draftVersion || quote.pricingContextHash !== hashPricingContext() || !quoteIsUnexpired(quote, now)) return null;
+  if (!samePricingFields(session.draft, quote.draftSnapshot as ExpressBasicSession['draft']) || quote.pricingContextHash !== hashPricingContext() || !quoteIsUnexpired(quote, now)) return null;
   return quote;
 }
 
@@ -51,6 +63,38 @@ export function buildPublicQuoteHistory(session: ExpressBasicSession, limit = 5)
   }));
 }
 
+function shippingSnapshot(draft: ExpressBasicSession['draft']): import('../../../modules/forms/express/types').ExpressFormInput {
+  const { senderName: _senderName, senderPhone: _senderPhone, receiverName: _receiverName, receiverPhone: _receiverPhone, ...shipping } = draft;
+  return structuredClone(shipping);
+}
+
+/** Full, version-preserving quote context for the final response model. */
+export function buildGeminiQuoteContext(session: ExpressBasicSession) {
+  const current = getValidCurrentQuote(session);
+  return {
+    currentQuote: current ? {
+      quoteNumber: current.quoteVersion,
+      shippingSnapshot: shippingSnapshot(current.draftSnapshot as ExpressBasicSession['draft']),
+      services: structuredClone(current.services),
+      surcharges: structuredClone(current.surcharges),
+      status: current.status,
+      isCurrent: true,
+      createdAt: current.createdAt,
+      expiresAt: current.expiresAt,
+    } : null,
+    quoteHistory: session.quoteHistory.map((quote) => ({
+      quoteNumber: quote.quoteVersion,
+      shippingSnapshot: shippingSnapshot(quote.draftSnapshot as ExpressBasicSession['draft']),
+      services: structuredClone(quote.services),
+      surcharges: structuredClone(quote.surcharges),
+      status: quote.status,
+      isCurrent: Boolean(current && current.quoteVersion === quote.quoteVersion),
+      createdAt: quote.createdAt,
+      expiresAt: quote.expiresAt,
+    })),
+  };
+}
+
 export function toPublicQuote(quote: QuoteRecord): PublicQuoteRecord {
   const { pricingContextHash: _internalFingerprint, draftSnapshot: _snapshot, ...publicQuote } = quote;
   return structuredClone(publicQuote);
@@ -59,7 +103,7 @@ export function toPublicQuote(quote: QuoteRecord): PublicQuoteRecord {
 function changedFieldsFromSnapshot(current: ExpressBasicSession['draft'], previous?: QuoteRecord): string[] {
   if (!previous) return [];
   const fields: string[] = [];
-  for (const key of ['pickup', 'destination', 'deliveryTime', 'notes'] as const) {
+  for (const key of ['pickup', 'destination', 'deliveryTime'] as const) {
     if (current[key] !== previous.draftSnapshot[key]) fields.push(key);
   }
   if (JSON.stringify(current.items) !== JSON.stringify(previous.draftSnapshot.items)) fields.push('items');
@@ -79,11 +123,11 @@ function skipped(session: ExpressBasicSession, validation: QuoteCalculationOutco
 export function maybeGenerateQuote(session: ExpressBasicSession, context: QuoteCalculationInput): QuoteCalculationOutcome {
   const validation = getCurrentValidation(session);
   if (session.status !== 'ACTIVE') return skipped(session, validation, 'SESSION_CLOSED');
-  if (validation.status !== 'VALID' || validation.rejected.length) return skipped(session, validation, session.pendingUpdateIssues.length ? 'PENDING_UPDATE' : 'DRAFT_INCOMPLETE', { rejectedFields: validation.rejected.map((issue) => issue.field) });
+  if (validation.status !== 'VALID' || validation.rejected.length) return skipped(session, validation, validation.rejected.some((issue) => isCompletenessBlockingIssue(issue, session.draft)) ? 'PENDING_UPDATE' : 'DRAFT_INCOMPLETE', { rejectedFields: validation.rejected.map((issue) => issue.field) });
 
   const contextHash = hashPricingContext();
   const previousQuote = session.quoteHistory.at(-1);
-  if (previousQuote && previousQuote.draftVersion === session.draftVersion && previousQuote.pricingContextHash === contextHash && quoteIsUnexpired(previousQuote) && !context.forceRefresh) {
+  if (previousQuote && samePricingFields(session.draft, previousQuote.draftSnapshot as ExpressBasicSession['draft']) && previousQuote.pricingContextHash === contextHash && quoteIsUnexpired(previousQuote) && !context.forceRefresh) {
     return {
       quote: previousQuote,
       created: false,
@@ -92,7 +136,7 @@ export function maybeGenerateQuote(session: ExpressBasicSession, context: QuoteC
     };
   }
 
-  const traceSteps: AITraceStep[] = [{ node: 'pricing_eligibility', status: 'ok', reason: previousQuote && previousQuote.draftVersion === session.draftVersion ? 'PRICING_CONTEXT_CHANGED_OR_REFRESH_REQUESTED' : 'DRAFT_COMPLETE_AND_CHANGED', detail: safeDetail({ draftVersion: session.draftVersion, previousQuoteVersion: previousQuote?.quoteVersion || 0, eligible: true, source: context.source }) }];
+  const traceSteps: AITraceStep[] = [{ node: 'pricing_eligibility', status: 'ok', reason: previousQuote && samePricingFields(session.draft, previousQuote.draftSnapshot as ExpressBasicSession['draft']) ? 'PRICING_CONTEXT_CHANGED_OR_REFRESH_REQUESTED' : 'DRAFT_COMPLETE_AND_CHANGED', detail: safeDetail({ draftVersion: session.draftVersion, previousQuoteVersion: previousQuote?.quoteVersion || 0, eligible: true, source: context.source }) }];
   const adapted = adaptExpressDraftToPricing(session.draft);
   if (!adapted.ok) {
     traceSteps.push({ node: 'pricing_adapter', status: 'skip', reason: 'LEGACY_PRICING_INPUT_NOT_EXACTLY_REPRESENTABLE', detail: safeDetail({ reason: adapted.reason, itemCount: session.draft.items.length }) });
@@ -101,7 +145,7 @@ export function maybeGenerateQuote(session: ExpressBasicSession, context: QuoteC
       quoteVersion: (previousQuote?.quoteVersion || 0) + 1,
       draftVersion: session.draftVersion,
       status: 'UNAVAILABLE', source: context.source,
-      draftSnapshot: structuredClone(session.draft), services: [], surcharges: [],
+      draftSnapshot: shippingSnapshot(session.draft), services: [], surcharges: [],
       changedFields: context.changedFields?.length ? [...context.changedFields] : changedFieldsFromSnapshot(session.draft, previousQuote),
       reply: '', createdAt, expiresAt: null, pricingContextHash: contextHash,
     };
@@ -154,7 +198,7 @@ export function maybeGenerateQuote(session: ExpressBasicSession, context: QuoteC
     draftVersion: session.draftVersion,
     status,
     source: context.source,
-    draftSnapshot: structuredClone(session.draft),
+    draftSnapshot: shippingSnapshot(session.draft),
     services,
     surcharges,
     changedFields: context.changedFields?.length ? [...context.changedFields] : changedFieldsFromSnapshot(session.draft, previousQuote),

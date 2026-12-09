@@ -1,6 +1,7 @@
 import type { ShippingInfo } from '../../../shared/types';
 import { normalizeFormWeight, validDimensions, validQuantity } from '../../../modules/forms/express/validator';
 import type { ExpressFormInput } from '../../../modules/forms/express/types';
+import { resolveProvinceFromAddress } from '../../../shared/data/vnAdministrative';
 
 export type PricingAdapterResult =
   | { ok: true; shippingInfo: ShippingInfo }
@@ -9,16 +10,20 @@ export type PricingAdapterResult =
 const toKg = (weight: number | null, unit: string): number | null =>
   weight === null ? null : normalizeFormWeight(weight, unit);
 
-/**
- * The legacy engine accepts per-item weights but only one shared dimensions
- * tuple. Refuse layouts whose volumetric weight cannot be represented exactly.
- */
+/** Convert accepted Express Basic cargo groups into the shared pricing input. */
 export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdapterResult {
   const items = draft.items;
   if (!items.length) return { ok: false, reason: 'NO_CARGO_ITEMS' };
+  const addressCity = (field: 'pickup' | 'destination', raw: string) => {
+    const resolution = draft.addressResolution?.[field];
+    return resolution?.rawAddress.trim() === raw.trim() && resolution.status === 'RESOLVED'
+      ? resolution.city || resolveProvinceFromAddress(raw).city
+      : resolveProvinceFromAddress(raw).city;
+  };
+  const senderCity = addressCity('pickup', draft.pickup);
+  const receiverCity = addressCity('destination', draft.destination);
+  if (!senderCity || !receiverCity) return { ok: false, reason: 'PROVINCE_REQUIRED' };
   if (items.some((item) => !validQuantity(item.quantity))) return { ok: false, reason: 'INVALID_ITEM_QUANTITY' };
-  const hasRepeatedDimensions = items.some((item) => item.quantity! > 1 && item.dimensions !== null);
-  if (hasRepeatedDimensions) return { ok: false, reason: 'LEGACY_ENGINE_CANNOT_REPRESENT_MULTIPLE_PACKAGE_DIMENSIONS' };
   const weighted = items.map((item) => {
     const unitWeight = toKg(item.weight, item.weightUnit);
     return unitWeight === null ? null : unitWeight * item.quantity!;
@@ -26,12 +31,19 @@ export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdap
   if (weighted.some((weight) => weight !== null && (!Number.isFinite(weight) || weight <= 0))) {
     return { ok: false, reason: 'INVALID_NORMALIZED_WEIGHT' };
   }
-  const hasAnyDimensions = items.some((item) => item.dimensions !== null);
-  if (hasAnyDimensions && items.length > 1) {
-    return { ok: false, reason: 'LEGACY_ENGINE_SUPPORTS_ONE_SHARED_DIMENSIONS_TUPLE' };
+  const dimensionGroups = items.map((item) => validDimensions(item.dimensions) ? item.dimensions : null);
+  const hasWeight = weighted.map((weight) => weight !== null);
+  const hasDimensions = dimensionGroups.map((dimensions) => dimensions !== null);
+  if (items.some((_item, index) => !hasWeight[index] && !hasDimensions[index])) {
+    return { ok: false, reason: 'NO_PRICEABLE_WEIGHT_OR_DIMENSIONS' };
   }
-  if (items.length > 1 && weighted.some((weight) => weight === null)) {
-    return { ok: false, reason: 'LEGACY_ENGINE_REQUIRES_WEIGHT_FOR_EACH_ITEM' };
+  const allWeightsKnown = hasWeight.every(Boolean);
+  const noWeightsKnown = hasWeight.every((value) => !value);
+  const allDimensionsKnown = hasDimensions.every(Boolean);
+  // Weight-only groups mixed with dimensions-only groups cannot provide both
+  // aggregate measurements required for the engine's existing max formula.
+  if (!allWeightsKnown && !(noWeightsKnown && allDimensionsKnown)) {
+    return { ok: false, reason: 'MIXED_CARGO_WEIGHT_DIMENSIONS_UNSUPPORTED' };
   }
 
   const normalizedItems = items.map((item, index) => ({
@@ -39,27 +51,35 @@ export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdap
     weight: weighted[index] === null ? '' : `${weighted[index]} kg`,
     weightKg: weighted[index] ?? 0,
   }));
-  const onlyItem = items.length === 1 ? items[0] : null;
-  const dimensions = onlyItem?.dimensions && validDimensions(onlyItem.dimensions)
+  const onlyDimensions = items.length === 1 ? dimensionGroups[0] : null;
+  const dimensions = onlyDimensions
     ? {
-      length: onlyItem.dimensions.length,
-      width: onlyItem.dimensions.width,
-      height: onlyItem.dimensions.height,
-      raw: `${onlyItem.dimensions.length} x ${onlyItem.dimensions.width} x ${onlyItem.dimensions.height} cm`,
+      length: onlyDimensions.length,
+      width: onlyDimensions.width,
+      height: onlyDimensions.height,
+      raw: `${onlyDimensions.length} x ${onlyDimensions.width} x ${onlyDimensions.height} cm`,
     }
     : { length: null, width: null, height: null, raw: '' };
-  const totalWeight = weighted.every((weight): weight is number => weight !== null)
-    ? Math.round(weighted.reduce((sum, weight) => sum + weight, 0) * 1_000_000) / 1_000_000
+  const totalWeight = allWeightsKnown
+    ? Math.round(weighted.reduce<number>((sum, weight) => sum + (weight ?? 0), 0) * 1_000_000) / 1_000_000
     : null;
+  const totalVolumeCm3 = dimensionGroups.reduce((sum, dimensions, index) => dimensions
+    ? sum + (dimensions as { length: number; width: number; height: number }).length
+      * (dimensions as { length: number; width: number; height: number }).width
+      * (dimensions as { length: number; width: number; height: number }).height
+      * items[index].quantity!
+    : sum, 0);
+  if (!Number.isFinite(totalVolumeCm3)) return { ok: false, reason: 'INVALID_NORMALIZED_VOLUME' };
 
   const shippingInfo: ShippingInfo = {
-    sender: { address: draft.pickup.trim() },
-    receiver: { address: draft.destination.trim() },
+    sender: { address: draft.pickup.trim(), city: senderCity },
+    receiver: { address: draft.destination.trim(), city: receiverCity },
     cargo: {
       items: totalWeight !== null ? normalizedItems : [],
       name: items.map((item) => item.name).join(', '),
       weight: totalWeight === null ? '' : `${totalWeight} kg`,
       weightKg: totalWeight,
+      ...(totalVolumeCm3 > 0 ? { totalVolumeCm3 } : {}),
       dimensions,
       category: '',
       specialNotes: draft.notes.trim(),
@@ -71,8 +91,5 @@ export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdap
     isComplete: true,
   };
 
-  if (items.length === 1 && weighted[0] === null && !dimensions.length) {
-    return { ok: false, reason: 'NO_PRICEABLE_WEIGHT_OR_DIMENSIONS' };
-  }
   return { ok: true, shippingInfo };
 }

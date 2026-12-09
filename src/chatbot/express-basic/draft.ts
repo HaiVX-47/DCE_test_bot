@@ -13,7 +13,7 @@ import type {
   FormValidationResult,
 } from '../../modules/forms/express/types';
 import { isGenericCargoWord } from '../extraction/express';
-import type { ExpressBasicSession } from './types';
+import type { ExpressBasicDraft, ExpressBasicSession } from './types';
 
 export type DraftUpdateSource = 'CHAT' | 'FORM';
 export type DraftItemOperation = 'ADD' | 'UPDATE' | 'REMOVE';
@@ -27,7 +27,7 @@ export interface ExpressDraftPatch extends Partial<Omit<ExpressFormInput, 'items
   removedItemIds?: string[];
 }
 export interface DraftPatchResult {
-  draft: ExpressFormInput;
+  draft: ExpressBasicDraft;
   validation: FormValidationResult;
   acceptedFields: string[];
   rejectedFields: FormValidationIssue[];
@@ -37,21 +37,30 @@ export interface DraftPatchResult {
   hasAcceptedFields: boolean;
 }
 
-const emptyDraft = (): ExpressFormInput => ({ pickup: '', destination: '', items: [], deliveryTime: '', notes: '' });
+const emptyDraft = (): ExpressBasicDraft => ({ pickup: '', destination: '', items: [], deliveryTime: '', notes: '', senderName: null, senderPhone: null, receiverName: null, receiverPhone: null });
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const normalizedName = (value: string) => value.trim().toLocaleLowerCase('vi-VN').replace(/\s+/gu, ' ');
 
-export function createEmptyDraft(): ExpressFormInput { return emptyDraft(); }
+export function createEmptyDraft(): ExpressBasicDraft { return emptyDraft(); }
 
 export function validateExpressDraft(draft: ExpressFormInput): FormValidationResult {
   // Older in-memory/session payloads predate package quantity. Migrate only
   // absent properties; explicit null remains unresolved and must be validated.
   draft.items = draft.items.map((item) => ({ ...item, quantity: item.quantity === undefined ? 1 : item.quantity }));
-  const base = validateExpressForm(draft);
+  const trustedAddressResolution = Object.fromEntries(
+    (['pickup', 'destination'] as const).flatMap((field) => {
+      const state = draft.addressResolution?.[field];
+      return state && state.rawAddress.trim() === draft[field].trim() ? [[field, state]] : [];
+    }),
+  ) as ExpressFormInput['addressResolution'];
+  const base = validateExpressForm(draft, trustedAddressResolution, { cargoPolicy: 'EXPRESS_BASIC' });
   const addressIssues = (['pickup', 'destination'] as const)
     .map((field) => draft.addressResolution?.[field])
-    .filter((state): state is ExpressAddressResolutionState => Boolean(state && state.status !== 'RESOLVED' && state.issue))
+    .filter((state, index): state is ExpressAddressResolutionState => {
+      const field = index === 0 ? 'pickup' : 'destination';
+      return Boolean(state && state.rawAddress.trim() === draft[field].trim() && state.status !== 'RESOLVED' && state.issue);
+    })
     .map((state) => state.issue!);
   const rejected = [...base.rejected, ...addressIssues];
   const seen = new Set<string>();
@@ -64,8 +73,13 @@ export function validateExpressDraft(draft: ExpressFormInput): FormValidationRes
   return { status: unique.length ? 'NEED_CLARIFICATION' : 'VALID', accepted: base.accepted, rejected: unique };
 }
 
-export function getDraft(session: ExpressBasicSession): ExpressFormInput {
+export function getDraft(session: ExpressBasicSession): ExpressBasicDraft {
   session.draft.items = session.draft.items.map((item) => ({ ...item, quantity: item.quantity === undefined ? 1 : item.quantity }));
+  const mutable = session.draft as ExpressBasicDraft;
+  mutable.senderName ??= null;
+  mutable.senderPhone ??= null;
+  mutable.receiverName ??= null;
+  mutable.receiverPhone ??= null;
   return structuredClone(session.draft);
 }
 
@@ -86,9 +100,15 @@ function fieldWasAccepted(issueField: string, acceptedFields: string[]): boolean
 
 export function clearResolvedPendingUpdateIssues(session: ExpressBasicSession, acceptedFields: string[]): void {
   if (!acceptedFields.length) return;
+  const removedIds = new Set(acceptedFields.flatMap((field) => {
+    const match = /^items\[([^\]]+)\]\.removed$/u.exec(field);
+    return match ? [match[1]] : [];
+  }));
   const quantityOrWeightWasAccepted = acceptedFields.some((field) => /^items\[[^\]]+\]\.(?:quantity|weight)$/u.test(field));
   session.pendingUpdateIssues = (session.pendingUpdateIssues || []).filter((issue) => {
     if (fieldWasAccepted(issue.field, acceptedFields)) return false;
+    const issueItemId = /^items\[([^\]]+)\]/u.exec(issue.field)?.[1];
+    if (issueItemId && removedIds.has(issueItemId)) return false;
     if (issue.code !== 'QUANTITY_REQUIRED') return true;
     if (issue.field === 'items[unresolved].quantity') return !quantityOrWeightWasAccepted;
     const target = /^items\[([^\]]+)\]\.quantity$/u.exec(issue.field)?.[1];
@@ -96,15 +116,39 @@ export function clearResolvedPendingUpdateIssues(session: ExpressBasicSession, a
   });
 }
 
-export function rememberPendingUpdateIssues(session: ExpressBasicSession, issues: FormValidationIssue[]): void {
+export function isCompletenessBlockingIssue(issue: FormValidationIssue, draft: ExpressBasicDraft): boolean {
+  if (issue.field === 'pickup' || issue.field === 'destination' || issue.field === 'deliveryTime') return true;
+  const itemMatch = /^items\[([^\]]+)\](?:\.([^.]*)|$)/u.exec(issue.field);
+  if (!itemMatch) return false;
+  const [, itemId, itemField = ''] = itemMatch;
+  if (issue.code === 'ITEM_TARGET_UNCLEAR' || issue.code === 'ITEM_NOT_FOUND') return true;
+  if (itemField === 'name') return false;
+  const item = draft.items.find((entry) => entry.id === itemId);
+  if (issue.code === 'INVALID_REQUESTED_UPDATE') {
+    return !item || ['quantity', 'weight', 'weightUnit', 'dimensions', 'operation', 'id'].includes(itemField);
+  }
+  if (itemField === 'quantity') return !item || !validQuantity(item.quantity);
+  if (itemField === 'operation' || itemField === 'id' || itemField === 'removedItemIds') return true;
+  if (itemField === 'weight' || itemField === 'weightUnit') {
+    return !item || (normalizeFormWeight(item.weight, item.weightUnit) === null && !validDimensions(item.dimensions));
+  }
+  if (itemField === 'dimensions') {
+    return !item || (normalizeFormWeight(item.weight, item.weightUnit) === null && !validDimensions(item.dimensions));
+  }
+  return issue.code === 'ITEM_TARGET_UNCLEAR' || issue.code === 'ITEM_NOT_FOUND';
+}
+
+export function rememberPendingUpdateIssues(session: ExpressBasicSession, issues: FormValidationIssue[], draft: ExpressBasicDraft = session.draft): void {
   const byKey = new Map((session.pendingUpdateIssues || []).map((issue) => [`${issue.field}:${issue.code}`, issue]));
-  for (const issue of issues) byKey.set(`${issue.field}:${issue.code}`, issue);
+  for (const issue of issues) {
+    if (isCompletenessBlockingIssue(issue, draft)) byKey.set(`${issue.field}:${issue.code}`, issue);
+  }
   session.pendingUpdateIssues = [...byKey.values()];
 }
 
 /** Validate a partial patch without requiring unrelated draft fields to be complete. */
 export function validateDraftPatch(
-  current: ExpressFormInput,
+  current: ExpressBasicDraft,
   input: unknown,
   source: DraftUpdateSource,
   pendingIssues: FormValidationIssue[] = [],
@@ -128,8 +172,10 @@ export function validateDraftPatch(
       const value = input[field];
         if (typeof value !== 'string') { reject(field, 'INVALID_TYPE', `Địa chỉ ${field === 'pickup' ? 'lấy hàng' : 'giao hàng'} phải là văn bản.`); continue; }
         if (!value.trim()) continue;
-      const check = validateExpressForm({ ...draft, [field]: value });
-      const issue = check.rejected.find((item) => item.field === field);
+        const check = validateExpressForm({ ...draft, [field]: value }, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
+        // An address without a known city is still valid collected input. Keep
+        // it in the Draft and let completeness ask only for province/city.
+        const issue = check.rejected.find((item) => item.field === field && item.code !== 'PROVINCE_REQUIRED');
       if (issue) reject(field, issue.code, issue.message);
       else {
         const next = value.trim();
@@ -141,7 +187,7 @@ export function validateDraftPatch(
     if ('deliveryTime' in input) {
       const value = input.deliveryTime;
       if (typeof value === 'string' && value.trim()) {
-        const check = validateExpressForm({ ...draft, deliveryTime: value });
+        const check = validateExpressForm({ ...draft, deliveryTime: value }, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
         const issue = check.rejected.find((item) => item.field === 'deliveryTime');
         if (issue) reject('deliveryTime', issue.code, issue.message);
         else {
@@ -212,7 +258,7 @@ export function validateDraftPatch(
               ? draft.items.filter((entry) => !removalSet.has(entry.id)).length
               : draft.items.length;
             if (effectiveItemCount >= 20) { reject(path, 'ITEM_LIMIT_EXCEEDED', 'Form giới hạn tối đa 20 mặt hàng.'); return; }
-            item = { id: typeof rawItem.id === 'string' && rawItem.id ? rawItem.id : randomUUID(), name: '', quantity: rawItem.quantity === undefined ? 1 : null, weight: null, weightUnit: 'kg', dimensions: null };
+            item = { id: typeof rawItem.id === 'string' && rawItem.id ? rawItem.id : randomUUID(), name: '', quantity: null, weight: null, weightUnit: 'kg', dimensions: null };
             draft.items.push(item);
             createdItem = true;
             changedFields.push(`${path}.created`);
@@ -254,10 +300,6 @@ export function validateDraftPatch(
               return;
             }
           }
-          if (draft.items.length <= 1) {
-            reject(`${path}.name`, 'LAST_ITEM_REQUIRED', 'Cần giữ lại ít nhất một mặt hàng trong yêu cầu.');
-            return;
-          }
           const removedIndex = draft.items.findIndex((entry) => entry.id === item!.id);
           if (removedIndex < 0) {
             reject(`${path}.id`, 'ITEM_NOT_FOUND', 'Không tìm thấy mặt hàng cần xóa.');
@@ -271,18 +313,21 @@ export function validateDraftPatch(
         const itemPrefix = `items[${item.id}]`;
         if ('name' in rawItem) {
           const name = rawItem.name;
-          if (typeof name !== 'string') reject(`${itemPrefix}.name`, 'INVALID_TYPE', 'Tên hàng phải là văn bản.');
-          else if (name.trim() && name.trim().length <= 200 && !isGenericCargoWord(name.trim())) {
+          if (name === null || name === undefined || name === '') {
+            // Null is no new value; never erase the accepted name.
+          } else if (typeof name !== 'string') reject(`${itemPrefix}.name`, 'INVALID_TYPE', 'Tên hàng phải là văn bản.');
+          else if (name.trim() && name.trim().length <= 200) {
             if (item.name !== name.trim()) { item.name = name.trim(); changedFields.push(`${itemPrefix}.name`); }
             acceptedFields.push(`${itemPrefix}.name`);
-          } else if (name.trim()) reject(`${itemPrefix}.name`, 'CARGO_NAME_REQUIRED', 'Vui lòng nhập tên hàng cụ thể.');
+          } else if (name.trim()) reject(`${itemPrefix}.name`, 'VALUE_TOO_LONG', 'Tên hàng không được dài quá 200 ký tự.');
         }
         if ('quantity' in rawItem) {
           const value = rawItem.quantity;
           if (value === null && source === 'CHAT') {
             // Null means no new quantity information; preserve the draft.
           } else if (!validQuantity(value)) {
-            reject(`${itemPrefix}.quantity`, 'INVALID_QUANTITY', 'Số lượng kiện phải là số nguyên lớn hơn 0.');
+            // Ignore invalid quantity as a field-level error; don't discard
+            // other valid data in this operation.
           } else {
             if (item.quantity !== value) { item.quantity = value; changedFields.push(`${itemPrefix}.quantity`); }
             acceptedFields.push(`${itemPrefix}.quantity`);
@@ -293,16 +338,19 @@ export function validateDraftPatch(
           if (value === null || value === undefined || value === '') {
             // Null is absence of an update and never erases accepted data.
           } else {
-            const unit = 'weightUnit' in rawItem && rawItem.weightUnit !== null
-              ? rawItem.weightUnit
-              : item.weight !== null ? item.weightUnit : null;
+            const unit = 'weightUnit' in rawItem ? rawItem.weightUnit : null;
             // A known number without a customer-provided or previously
             // accepted unit is incomplete, not an invalid value to repair.
             if (unit === null) {
               // Leave the draft unchanged; final completeness asks the customer.
+              if (source === 'CHAT' && itemOperation === 'UPDATE' && typeof value === 'number') {
+                reject(`${itemPrefix}.weight`, 'INVALID_REQUESTED_UPDATE', 'Cần làm rõ đơn vị của cân nặng mới trước khi cập nhật báo giá.');
+              }
             } else {
               const normalized = normalizeFormWeight(value, unit);
-              if (normalized === null || typeof value !== 'number' || typeof unit !== 'string') reject(`${itemPrefix}.weight`, 'INVALID_WEIGHT', 'Cân nặng phải là số dương với đơn vị hợp lệ.');
+              if (normalized === null || typeof value !== 'number' || typeof unit !== 'string') {
+                reject(`${itemPrefix}.weight`, source === 'CHAT' && itemOperation === 'UPDATE' ? 'INVALID_REQUESTED_UPDATE' : 'INVALID_WEIGHT', 'Cân nặng phải là số dương với đơn vị hợp lệ.');
+              }
               else {
                 if (item.weight !== value || item.weightUnit !== unit) { item.weight = value; item.weightUnit = unit as ExpressFormItem['weightUnit']; changedFields.push(`${itemPrefix}.weight`); }
                 acceptedFields.push(`${itemPrefix}.weight`);
@@ -314,23 +362,30 @@ export function validateDraftPatch(
           const value = rawItem.dimensions;
           if (value === null || value === undefined) {
             // Empty dimensions do not erase a previous valid size.
-          } else if (source === 'CHAT' && isRecord(value)
-            && Object.keys(value).length > 0
-            && Object.keys(value).every((key) => ['length', 'width', 'height'].includes(key))
-            && Object.values(value).every((dimension) => typeof dimension === 'number' && Number.isFinite(dimension) && dimension > 0)) {
-            // Keep customer-provided dimensions incrementally. The full Form
-            // validator still marks the draft incomplete until all 3 exist;
-            // this is missing data, so it must not trigger Gemini REPAIR.
+          } else if (isRecord(value)
+            && Object.keys(value).every((key) => ['length', 'width', 'height'].includes(key))) {
+            // Each axis is an independent value. Keep valid axes and leave
+            // invalid or absent axes unchanged; cargo completeness decides
+            // whether the remaining dimensions are needed for pricing.
             const dimensions = { length: item.dimensions?.length ?? null, width: item.dimensions?.width ?? null, height: item.dimensions?.height ?? null };
+            let hasAcceptedDimension = false;
             for (const key of ['length', 'width', 'height'] as const) {
               const dimension = value[key];
-              if (typeof dimension === 'number' && dimensions[key] !== dimension) dimensions[key] = dimension;
+              if (dimension === null || dimension === undefined) continue;
+              if (typeof dimension === 'number' && Number.isFinite(dimension) && dimension > 0) {
+                hasAcceptedDimension = true;
+                if (dimensions[key] !== dimension) dimensions[key] = dimension;
+              }
             }
-            if (!same(item.dimensions, dimensions)) {
+            if (hasAcceptedDimension && !same(item.dimensions, dimensions)) {
               item.dimensions = dimensions;
               changedFields.push(`${itemPrefix}.dimensions`);
             }
-            acceptedFields.push(`${itemPrefix}.dimensions`);
+            if (hasAcceptedDimension) acceptedFields.push(`${itemPrefix}.dimensions`);
+            else if (source === 'CHAT' && itemOperation === 'UPDATE'
+              && Object.values(value).some((dimension) => dimension !== null && dimension !== undefined)) {
+              reject(`${itemPrefix}.dimensions`, 'INVALID_REQUESTED_UPDATE', 'Kích thước mới chưa có chiều hợp lệ để cập nhật báo giá.');
+            }
           } else if (!validDimensions(value)) reject(`${itemPrefix}.dimensions`, 'DIMENSIONS_INCOMPLETE', 'Kích thước cần đủ ba chiều dương (cm).');
           else if (!same(item.dimensions, value)) {
             item.dimensions = { length: value.length, width: value.width, height: value.height };
@@ -375,7 +430,7 @@ export function validateDraftPatch(
     }
   }
 
-  const baseValidation = validateExpressForm(draft);
+  const baseValidation = validateExpressForm(draft, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
   const issues = [...baseValidation.rejected, ...rejectedFields];
   const seen = new Set<string>();
   const validation: FormValidationResult = {
@@ -430,11 +485,14 @@ export function updateDraft(
   const rejectedFields = [...result.rejectedFields, ...addressIssues];
   const finalChangedFields = [...new Set(changedFields)];
   if (finalChangedFields.length) {
-    session.draft = draft;
+    session.draft = draft as ExpressBasicDraft;
     session.draftVersion += 1;
     session.updatedAt = Date.now();
   }
-  session.lastValidation = validation;
+  // Persist only validation of the resulting Draft. Per-patch issues are
+  // returned to the current caller and only blocking required changes are
+  // retained separately as pendingUpdateIssues.
+  session.lastValidation = baseValidation;
   return {
     ...result,
     validation,
