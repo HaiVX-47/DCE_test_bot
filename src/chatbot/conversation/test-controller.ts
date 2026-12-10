@@ -1,8 +1,9 @@
-import { applySpamAssessment, GEMINI_FAILURE_REPLY, getPauseReason, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, pauseForGeminiFailure, withKeyedSerialLock } from './control';
+import { applySpamAssessment, getPauseReason, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, pauseForGeminiFailure, withKeyedSerialLock } from './control';
 import { getHumanPauseUntil } from './handover/pause';
 import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking';
 import { sendTestScopedReply } from '../../modules/zalo/messaging/notifications/chatbot';
 import { processExpressBasic } from '../express-basic/service';
+import { buildGeminiFailureReply } from '../express-basic/failure-reply';
 import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, isCurrentSession, replaceClosedSessionWithNewOrder, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { invalidateConversationGeneration, getConversationGeneration } from './locks';
@@ -161,22 +162,23 @@ export async function routeTestMessage(
           working.updatedAt = Date.now();
           if (result.newOrder && expressSession.status === 'CLOSED') expressSession = replaceClosedSessionWithNewOrder(expressSession, working);
           else commitSessionChanges(expressSession, working);
+          const fallbackReply = buildGeminiFailureReply(expressSession);
 
           const delivery = await pauseForGeminiFailure(test, () => {
             result.aiTrace?.steps.push({ node: 'session_pause', status: 'ok', reason: 'GEMINI_FAILURE', detail: { isPaused: test.isPaused, pauseReason: test.pauseReason, pausedAt: test.pausedAt, fallbackAttempted: true, scope: 'TEST_SANDBOX_SESSION' } });
             recordTestTrace(test, { source: 'CHAT', customerMessage: input.text, deliveryStatus: 'SUPPRESSED', aiTrace: result.aiTrace, detail: { reason: 'SESSION_PAUSED', pauseReason: test.pauseReason } });
           }, async () => {
             if (!await canContinue()) return false;
-            botReply = GEMINI_FAILURE_REPLY;
-            return (dependencies.sendTestScopedReply || sendTestScopedReply)(test.recipientUserId, GEMINI_FAILURE_REPLY, 'AI_PAUSE_NOTICE', sendContext(test, () => getConversationGeneration(safetyAliases(test)) === generation));
+            botReply = fallbackReply;
+            return (dependencies.sendTestScopedReply || sendTestScopedReply)(test.recipientUserId, fallbackReply, 'AI_PAUSE_NOTICE', sendContext(test, () => getConversationGeneration(safetyAliases(test)) === generation));
           });
           const sent = delivery.sent;
           deliveryStatus = sent ? 'SENT' : delivery.pauseCreated ? 'NOT_SENT' : 'SUPPRESSED';
           detail = { reason: 'GEMINI_FAILURE', code: result.geminiFailureCode, pauseCreated: delivery.pauseCreated, deliveryStatus };
           if (!delivery.pauseCreated) result.aiTrace?.steps.push({ node: 'session_pause', status: 'skip', reason: 'SESSION_ALREADY_PAUSED', detail: { pauseReason: test.pauseReason } });
-          result.aiTrace?.steps.push({ node: 'gemini_failure_fallback', status: sent ? 'ok' : delivery.pauseCreated ? 'error' : 'skip', reason: sent ? 'FALLBACK_SENT' : delivery.pauseCreated ? 'FALLBACK_SEND_FAILED_OR_GUARD_BLOCKED' : 'FALLBACK_ALREADY_CLAIMED', detail: { deliveryStatus, pauseReason: test.pauseReason, messageLength: GEMINI_FAILURE_REPLY.length } });
-          if (sent && isCurrentTestSession(test)) test.messages.push({ role: 'model', content: GEMINI_FAILURE_REPLY, timestamp: Date.now(), aiTrace: result.aiTrace });
-          if (input.messageId) storeIdempotentResult(expressSession.sessionId, input.messageId, { ...result, reply: deliveryStatus === 'SENT' ? GEMINI_FAILURE_REPLY : '', suppressed: deliveryStatus !== 'SENT' });
+          result.aiTrace?.steps.push({ node: 'gemini_failure_fallback', status: sent ? 'ok' : delivery.pauseCreated ? 'error' : 'skip', reason: sent ? 'FALLBACK_SENT' : delivery.pauseCreated ? 'FALLBACK_SEND_FAILED_OR_GUARD_BLOCKED' : 'FALLBACK_ALREADY_CLAIMED', detail: { deliveryStatus, pauseReason: test.pauseReason, messageLength: fallbackReply.length } });
+          if (sent && isCurrentTestSession(test)) test.messages.push({ role: 'model', content: fallbackReply, timestamp: Date.now(), aiTrace: result.aiTrace });
+          if (input.messageId) storeIdempotentResult(expressSession.sessionId, input.messageId, { ...result, reply: deliveryStatus === 'SENT' ? fallbackReply : '', suppressed: deliveryStatus !== 'SENT' });
           console.warn(`[GEMINI_FAILURE_PAUSED] test_session=${test.id} code=${result.geminiFailureCode} delivery=${deliveryStatus}`);
           return;
         }

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applySpamAssessment, ensureConversationControl, getPauseReason, pauseConversation, pauseForGeminiFailure, recordCustomerMessage, withKeyedSerialLock, MAX_CUSTOMER_MESSAGES, MAX_CONSECUTIVE_SPAM, GEMINI_FAILURE_REPLY } from '../src/chatbot/conversation/control';
+import { applySpamAssessment, ensureConversationControl, getPauseReason, pauseConversation, pauseForGeminiFailure, recordCustomerMessage, withKeyedSerialLock, MAX_CUSTOMER_MESSAGES, MAX_CONSECUTIVE_SPAM } from '../src/chatbot/conversation/control';
 
 const fresh = () => ensureConversationControl({});
 
@@ -38,7 +38,6 @@ test('Gemini failure pause persists before sending exactly one fallback under co
   assert.equal(outcomes.filter((result) => result.pauseCreated).length, 1);
   assert.equal(s.isPaused, true);
   assert.equal(s.pauseReason, 'GEMINI_FAILURE');
-  assert.match(GEMINI_FAILURE_REPLY, /1\. Địa chỉ lấy hàng\.[\s\S]*4\. Thời gian giao nhận mong muốn\./u);
 });
 test('failed Gemini fallback remains locked and is never retried in that session', async () => {
   const s = fresh();

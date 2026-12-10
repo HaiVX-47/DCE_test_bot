@@ -4,7 +4,7 @@ import { createServer } from 'node:http';
 import express from 'express';
 import test from 'node:test';
 import { expressBasicRouter } from '../src/chatbot/express-basic/routes';
-import { GEMINI_FAILURE_REPLY } from '../src/chatbot/conversation/control';
+import { buildGeminiFailureReply } from '../src/chatbot/express-basic/failure-reply';
 import { clearExpressBasicSessionsForTests, getExperimentSession } from '../src/chatbot/express-basic/session';
 
 test('Web Test returns the Gemini failure fallback once and suppresses later turns in that session', async () => {
@@ -26,11 +26,10 @@ test('Web Test returns the Gemini failure fallback once and suppresses later tur
     assert.equal(firstResponse.status, 200);
     const first = await firstResponse.json() as any;
     assert.equal(first.paused, true);
-    assert.equal(first.reply, GEMINI_FAILURE_REPLY);
-    assert.equal(first.geminiFailureCode, 'GEMINI_NO_CLIENT');
-
     const session = getExperimentSession(experimentId);
     assert.ok(session);
+    assert.equal(first.reply, buildGeminiFailureReply(session));
+    assert.equal(first.geminiFailureCode, 'GEMINI_NO_CLIENT');
     assert.equal(session.isPaused, true);
     assert.equal(session.pauseReason, 'GEMINI_FAILURE');
     assert.deepEqual(session.history.map((entry) => entry.role), ['user', 'model']);

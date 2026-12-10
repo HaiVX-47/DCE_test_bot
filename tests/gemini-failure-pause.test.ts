@@ -8,7 +8,7 @@ import { zaloUserSessions } from '../src/chatbot/conversation/state';
 import { inMemoryCustomers } from '../src/modules/customer/state';
 import { clearTestSessionsForTests, startTestSession, findTestSession } from '../src/chatbot/conversation/test-session';
 import { clearExpressBasicSessionsForTests } from '../src/chatbot/express-basic/session';
-import { GEMINI_FAILURE_REPLY } from '../src/chatbot/conversation/control';
+import { buildGeminiFailureReply } from '../src/chatbot/express-basic/failure-reply';
 import type { ExpressBasicResponse } from '../src/chatbot/express-basic/types';
 import type { processExpressBasic } from '../src/chatbot/express-basic/service';
 
@@ -29,7 +29,14 @@ test('Production conversation locks on Gemini failure, sends once, and continues
   let processCalls = 0;
   const sent: string[] = [];
   const dependencies = {
-    processExpressBasic: (async (working) => { processCalls++; return failureResponse(working); }) as typeof processExpressBasic,
+    processExpressBasic: (async (working) => {
+      processCalls++;
+      // Model a first extraction accepted by Backend before the later Gemini call fails.
+      working.draft.pickup = '293 phố Vọng, Hà Nội';
+      working.draft.destination = '15 Lạch Tray, Hải Phòng';
+      working.draft.items = [{ id: 'accepted-fruit', name: 'hoa quả', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }];
+      return failureResponse(working);
+    }) as typeof processExpressBasic,
     sendPauseNotice: async (_user: string, text: string) => { sent.push(text); return false; },
   };
   try {
@@ -38,7 +45,11 @@ test('Production conversation locks on Gemini failure, sends once, and continues
     }
     const session = zaloUserSessions.get(user)!;
     assert.equal(processCalls, 1);
-    assert.deepEqual(sent, [GEMINI_FAILURE_REPLY]);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /1\. Địa chỉ lấy hàng: 293 phố Vọng, Hà Nội/u);
+    assert.match(sent[0], /2\. Địa chỉ giao hàng: 15 Lạch Tray, Hải Phòng/u);
+    assert.match(sent[0], /3\. Hàng hóa: 1 kiện hoa quả, 10 kg\/kiện/u);
+    assert.match(sent[0], /4\. Thời gian giao nhận: \[Cần bổ sung\]/u);
     assert.equal(session.isPaused, true);
     assert.equal(session.pauseReason, 'GEMINI_FAILURE');
     assert.equal(session.history.filter((entry) => entry.role === 'user').length, 2);
@@ -64,7 +75,14 @@ test('Test Sandbox Gemini failure pause is isolated and suppresses later AI and 
   let processCalls = 0;
   const sent: string[] = [];
   const dependencies = {
-    processExpressBasic: (async (working) => { processCalls++; return failureResponse(working); }) as typeof processExpressBasic,
+    processExpressBasic: (async (working) => {
+      processCalls++;
+      // Model a first extraction accepted by Backend before the later Gemini call fails.
+      working.draft.pickup = '293 phố Vọng, Hà Nội';
+      working.draft.destination = '15 Lạch Tray, Hải Phòng';
+      working.draft.items = [{ id: 'accepted-fruit', name: 'hoa quả', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }];
+      return failureResponse(working);
+    }) as typeof processExpressBasic,
     sendTestScopedReply: async (_user: string, text: string) => { sent.push(text); return true; },
   };
   const input = (messageId: string, text: string) => ({ oaId, customerId: user, recipientUserId: user, aliases: [user], text, messageId });
@@ -74,7 +92,11 @@ test('Test Sandbox Gemini failure pause is isolated and suppresses later AI and 
     assert.equal(session.isPaused, true);
     assert.equal(session.pauseReason, 'GEMINI_FAILURE');
     assert.equal(processCalls, 1);
-    assert.deepEqual(sent, [GEMINI_FAILURE_REPLY]);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /1\. Địa chỉ lấy hàng: 293 phố Vọng, Hà Nội/u);
+    assert.match(sent[0], /2\. Địa chỉ giao hàng: 15 Lạch Tray, Hải Phòng/u);
+    assert.match(sent[0], /3\. Hàng hóa: 1 kiện hoa quả, 10 kg\/kiện/u);
+    assert.match(sent[0], /4\. Thời gian giao nhận: \[Cần bổ sung\]/u);
     assert.equal(session.messages.filter((entry) => entry.role === 'user').length, 2);
     assert.equal(findTestSession(oaId, [user]), session);
   } finally {

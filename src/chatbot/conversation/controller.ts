@@ -11,9 +11,10 @@ import { handlePartnerZaloMessage } from './orchestrator';
 import { logZaloEvent } from '../../modules/zalo/events';
 import { recordCrmInteraction } from '../../modules/customer/service';
 import { randomUUID } from 'node:crypto';
-import { applySpamAssessment, ensureConversationControl, GEMINI_FAILURE_REPLY, getPauseReason, MAX_CONSECUTIVE_SPAM, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, pauseForGeminiFailure, recordCustomerMessage, withKeyedSerialLock } from './control';
+import { applySpamAssessment, ensureConversationControl, getPauseReason, MAX_CONSECUTIVE_SPAM, MAX_CUSTOMER_MESSAGES, PAUSE_SUPPORT_REPLY, pauseConversation, pauseForGeminiFailure, recordCustomerMessage, withKeyedSerialLock } from './control';
 import { conversationLocks, getConversationGeneration } from './locks';
 import { processExpressBasic } from '../express-basic/service';
+import { buildGeminiFailureReply } from '../express-basic/failure-reply';
 import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, replaceClosedSessionWithNewOrder, resetZaloSession, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { expressDraftToCrmInfo } from '../express-basic/crm-adapter';
@@ -330,6 +331,7 @@ export async function handleZaloConversationEvent(
           working.updatedAt = Date.now();
           if (result.newOrder && expressSession.status === 'CLOSED') expressSession = replaceClosedSessionWithNewOrder(expressSession, working);
           else commitSessionChanges(expressSession, working);
+          const fallbackReply = buildGeminiFailureReply(expressSession);
           session.history.push({ role: 'user', content: userText });
           session.currentInfo = expressDraftToCrmInfo(expressSession.draft);
           session.lastActive = Date.now();
@@ -343,23 +345,23 @@ export async function handleZaloConversationEvent(
             saveSessionsCache();
           }, async () => {
             if (!await generationStillCurrent('BEFORE_GEMINI_FAILURE_FALLBACK')) return false;
-            return (dependencies.sendPauseNotice || sendPauseNotice)(userId, GEMINI_FAILURE_REPLY);
+            return (dependencies.sendPauseNotice || sendPauseNotice)(userId, fallbackReply);
           });
           const sent = delivery.sent;
           if (!delivery.pauseCreated) aiTrace.steps.push({ node: 'session_pause', status: 'skip', reason: 'SESSION_ALREADY_PAUSED', detail: { pauseReason: session.pauseReason } });
-          aiTrace.steps.push({ node: 'gemini_failure_fallback', status: sent ? 'ok' : 'error', reason: sent ? 'FALLBACK_SENT' : delivery.pauseCreated ? 'FALLBACK_SEND_FAILED_OR_GUARD_BLOCKED' : 'FALLBACK_ALREADY_CLAIMED', detail: { deliveryStatus: sent ? 'SENT' : 'NOT_SENT', pauseReason: session.pauseReason, messageLength: GEMINI_FAILURE_REPLY.length } });
+          aiTrace.steps.push({ node: 'gemini_failure_fallback', status: sent ? 'ok' : 'error', reason: sent ? 'FALLBACK_SENT' : delivery.pauseCreated ? 'FALLBACK_SEND_FAILED_OR_GUARD_BLOCKED' : 'FALLBACK_ALREADY_CLAIMED', detail: { deliveryStatus: sent ? 'SENT' : 'NOT_SENT', pauseReason: session.pauseReason, messageLength: fallbackReply.length } });
           if (sent) {
-            expressSession.history.push({ role: 'model', content: GEMINI_FAILURE_REPLY });
+            expressSession.history.push({ role: 'model', content: fallbackReply });
             if (expressSession.history.length > 40) expressSession.history.splice(0, expressSession.history.length - 40);
             expressSession.updatedAt = Date.now();
-            session.history.push({ role: 'model', content: GEMINI_FAILURE_REPLY });
+            session.history.push({ role: 'model', content: fallbackReply });
             session.lastBotMessageAt = Date.now();
             saveSessionsCache();
-            await recordCrmInteraction(userId, 'bot', GEMINI_FAILURE_REPLY, session.currentInfo, 'ShipBot AI (Gemini failure handover)', session.sessionId, aiTrace);
+            await recordCrmInteraction(userId, 'bot', fallbackReply, session.currentInfo, 'ShipBot AI (Gemini failure handover)', session.sessionId, aiTrace);
           } else {
             logZaloEvent('error', `[GEMINI_FAILURE_FALLBACK] customer=${userId} code=${result.geminiFailureCode} delivery=NOT_SENT; session remains paused`);
           }
-          if (messageId) storeIdempotentResult(expressSession.sessionId, messageId, { ...result, reply: sent ? GEMINI_FAILURE_REPLY : '', suppressed: !sent });
+          if (messageId) storeIdempotentResult(expressSession.sessionId, messageId, { ...result, reply: sent ? fallbackReply : '', suppressed: !sent });
           console.warn(`[GEMINI_FAILURE_PAUSED] customer=${userId} code=${result.geminiFailureCode} fallback_sent=${sent}`);
           return;
         }
