@@ -1,7 +1,7 @@
 // Internal application settings; not environment variables.
 // Change these in code only when the corresponding integration is ready.
 // Never commit real secrets here or share a ZIP containing them.
-export type TokenMode = 'disabled' | 'access_only' | 'local_owner';
+export type TokenMode = 'disabled' | 'access_only' | 'portal_managed';
 
 export const runtime = {
   host: '0.0.0.0',
@@ -11,8 +11,7 @@ export const runtime = {
   },
   zalo: {
     live: false,
-    tokenMode: 'local_owner' as TokenMode,
-    refresh: true,
+    tokenMode: 'portal_managed' as TokenMode,
   },
   chatbot: {
     rideModel: 'gemini-3.1-flash-lite',

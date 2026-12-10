@@ -26,7 +26,7 @@ services:
       postgres:
         condition: service_healthy
     ports:
-      - "2701:2700"
+      - "2700:2700"
     environment:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: 2700
@@ -37,15 +37,82 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-shipbot}:${POSTGRES_PASSWORD:-shipbot_secret}@postgres:2732/${POSTGRES_DB:-shipbot_db}
       ZALO_APP_ID: ${ZALO_APP_ID:-}
       ZALO_APP_SECRET: ${ZALO_APP_SECRET:-}
-      ZALO_OA_ACCESS_TOKEN: ${ZALO_OA_ACCESS_TOKEN:-}
-      ZALO_REFRESH_TOKEN: ${ZALO_REFRESH_TOKEN:-}
+      PORTAL_TOKEN_ENDPOINT: ${PORTAL_TOKEN_ENDPOINT:-}
+      PORTAL_TOKEN_CLIENT_KEY: ${PORTAL_TOKEN_CLIENT_KEY:-}
+      PORTAL_TOKEN_OA_ID: ${PORTAL_TOKEN_OA_ID:-}
+      PORTAL_TOKEN_API_CONFIRMED: ${PORTAL_TOKEN_API_CONFIRMED:-false}
+      PORTAL_TOKEN_TIMEOUT_MS: ${PORTAL_TOKEN_TIMEOUT_MS:-5000}
       ZALO_WEBHOOK_RELAY_SECRET: ${ZALO_WEBHOOK_RELAY_SECRET:-}
       ZALO_WEBHOOK_RELAY_ONLY: ${ZALO_WEBHOOK_RELAY_ONLY:-true}
+      CALL_MONITORING_AMI_HOST: ${CALL_MONITORING_AMI_HOST:-call-monitoring-ami-tunnel}
+      CALL_MONITORING_AMI_PORT: ${CALL_MONITORING_AMI_PORT:-5041}
+      CALL_MONITORING_AMI_TUNNEL_AUTO_START: "false"
+      ZBS_TOKEN_MODE: sms_service
+      LEAD_LEDGER_FILE: /app/data/lead-ledger.jsonl
+      SEND_LEDGER_FILE: /app/data/send-ledger.jsonl
+      ZBS_TOKEN_CACHE_FILE: /app/data/zbs-tokens.json
+      CALL_MONITORING_LOGS_DIR: /app/logs
+    volumes:
+      - type: bind
+        source: ./call-monitoring-service/.env
+        target: /app/call-monitoring-service/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ./call-monitoring-service/runtime/service.env
+        target: /app/call-monitoring-service/runtime/service.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./call-monitoring-service/data:/app/data
+      - ./call-monitoring-service/logs:/app/logs
     networks:
       default: {}
       dce-webhook-relay:
         aliases:
           - dce-test-bot-relay
+
+
+  call-monitoring-pbx-prepare:
+    profiles: ["call-monitoring"]
+    build:
+      context: ./call-monitoring-service
+      dockerfile: Dockerfile.ssh
+    image: dce-test-call-monitoring-ssh:local
+    env_file:
+      - path: ./call-monitoring-service/.env
+        required: false
+    volumes:
+      - ./call-monitoring-service/secrets/ssh:/ssh:ro
+      - ./call-monitoring-service/scripts/pbx-prepare.sh:/scripts/pbx-prepare.sh:ro
+    entrypoint: ["/bin/bash", "/scripts/pbx-prepare.sh"]
+    restart: "no"
+
+  call-monitoring-ami-tunnel:
+    profiles: ["call-monitoring"]
+    image: dce-test-call-monitoring-ssh:local
+    build:
+      context: ./call-monitoring-service
+      dockerfile: Dockerfile.ssh
+    env_file:
+      - path: ./call-monitoring-service/.env
+        required: false
+    volumes:
+      - ./call-monitoring-service/secrets/ssh:/ssh:ro
+      - ./call-monitoring-service/scripts/ami-tunnel-docker.sh:/scripts/ami-tunnel-docker.sh:ro
+    entrypoint: ["/bin/bash", "/scripts/ami-tunnel-docker.sh"]
+    depends_on:
+      call-monitoring-pbx-prepare:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "nc -w 3 127.0.0.1 5041 </dev/null | grep -q 'Asterisk Call Manager/'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
 
 volumes:
   pg_data:

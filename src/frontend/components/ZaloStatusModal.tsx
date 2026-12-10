@@ -22,25 +22,23 @@ import { RoutingConfig } from '../../shared/types';
 
 interface ZaloStatusData {
   connected: boolean;
-  tokenValid: boolean;
+  tokenValid: boolean | null;
+  smsGateway?: { configured: boolean; connected?: boolean | null; statusEndpoint?: string };
+  tokenProviderAvailable?: boolean;
+  tokenOwner?: string;
+  refreshOwner?: string;
+  localRefreshEnabled?: boolean;
+  localTokenPersistence?: boolean;
   zaloError: number | null;
   zaloMessage: string;
   database?: {
     connected: boolean;
     type: string;
   };
-  oauth?: {
-    loginUrl: string;
-    callbackUrl: string;
-  };
   config: {
     appId: string;
     hasAppSecret: boolean;
-    hasAccessToken: boolean;
-    hasRefreshToken: boolean;
     liveEnabled: boolean;
-    accessTokenMasked: string | null;
-    refreshTokenMasked: string | null;
   };
   ops?: {
     phone: string;
@@ -52,7 +50,6 @@ interface ZaloStatusData {
     activeSessions: number;
     serverTime: string;
     uptimeSeconds: number;
-    tokenAgeHours?: number;
   };
   logs: Array<{
     timestamp: string;
@@ -77,8 +74,6 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
 }) => {
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ZaloStatusData | null>(null);
-  const [accessTokenInput, setAccessTokenInput] = useState('');
-  const [refreshTokenInput, setRefreshTokenInput] = useState('');
   const [opsPhoneInput, setOpsPhoneInput] = useState('0934691766');
   const [supplierNameInput, setSupplierNameInput] = useState('Dichung Express');
   const [supplierPhoneInput, setSupplierPhoneInput] = useState('0906106066');
@@ -96,18 +91,25 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
   const [asteriskCalls, setAsteriskCalls] = useState<Array<{ id: string; normalizedPhone: string; channelUsed: string; status: string; createdAt: string }>>([]);
   const [isSavingAsterisk, setIsSavingAsterisk] = useState(false);
   const [actionMessage, setActionMessage] = useState<{ text: string; isError: boolean } | null>(null);
-  const [isUpdating, setIsUpdating] = useState(false);
   const [isTogglingLive, setIsTogglingLive] = useState(false);
-  const [activeTab, setActiveTab] = useState<'overview' | 'routing' | 'update' | 'database' | 'logs' | 'guide'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'routing' | 'database' | 'logs' | 'guide'>('overview');
   const [copied, setCopied] = useState(false);
-  const [copiedCallback, setCopiedCallback] = useState(false);
 
   const fetchStatus = async () => {
     setLoading(true);
     setActionMessage(null);
     try {
-      const res = await fetch('/api/zalo/status');
+      const passcode = localStorage.getItem('dce_admin_passcode_v1');
+      const headers = passcode ? { 'x-admin-passcode': passcode } : undefined;
+      const [res, callMonitoringRes] = await Promise.all([
+        fetch('/api/zalo/status', { headers }),
+        fetch('/call-monitoring/api/status', { headers }).catch(() => null),
+      ]);
       const json: ZaloStatusData = await res.json();
+      if (callMonitoringRes?.ok) {
+        const monitoring = await callMonitoringRes.json();
+        json.smsGateway = { configured: json.smsGateway?.configured ?? false, connected: monitoring.smsGateway?.connected ?? null, statusEndpoint: json.smsGateway?.statusEndpoint };
+      }
       setData(json);
       if (json.routing) {
         setOpsPhoneInput(json.routing.opsPhone ?? '0934691766');
@@ -323,79 +325,11 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
     }
   };
 
-  const handleUpdateToken = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!accessTokenInput.trim() && !refreshTokenInput.trim()) {
-      setActionMessage({ text: 'Vui lòng nhập Access Token hoặc Refresh Token!', isError: true });
-      return;
-    }
-
-    setIsUpdating(true);
-    setActionMessage(null);
-    try {
-      const res = await fetch('/api/zalo/update-token', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          accessToken: accessTokenInput.trim() || undefined,
-          refreshToken: refreshTokenInput.trim() || undefined,
-        }),
-      });
-      const resJson = await res.json();
-      if (resJson.success) {
-        setActionMessage({
-          text: resJson.message || 'Cập nhật token thành công!',
-          isError: !resJson.tokenValid,
-        });
-        setAccessTokenInput('');
-        setRefreshTokenInput('');
-        fetchStatus();
-      } else {
-        setActionMessage({ text: resJson.error || 'Cập nhật thất bại', isError: true });
-      }
-    } catch (err: any) {
-      setActionMessage({ text: `Lỗi kết nối: ${err.message}`, isError: true });
-    } finally {
-      setIsUpdating(false);
-    }
-  };
-
-  const handleRefreshNow = async () => {
-    setIsUpdating(true);
-    setActionMessage(null);
-    try {
-      const res = await fetch('/api/zalo/refresh-now', {
-        method: 'POST',
-      });
-      const resJson = await res.json();
-      if (resJson.success) {
-        setActionMessage({ text: 'Làm mới token thành công!', isError: false });
-        fetchStatus();
-      } else {
-        setActionMessage({
-          text: resJson.message || 'Không thể làm mới token bằng Refresh Token hiện tại.',
-          isError: true,
-        });
-      }
-    } catch (err: any) {
-      setActionMessage({ text: `Lỗi: ${err.message}`, isError: true });
-    } finally {
-      setIsUpdating(false);
-    }
-  };
-
   const copyWebhookUrl = () => {
     const url = `${window.location.origin}/api/zalo/webhook`;
     navigator.clipboard.writeText(url);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
-  };
-
-  const copyCallbackUrl = () => {
-    const url = `${window.location.origin}/api/zalo/oauth/callback`;
-    navigator.clipboard.writeText(url);
-    setCopiedCallback(true);
-    setTimeout(() => setCopiedCallback(false), 2000);
   };
 
   if (!isOpen) return null;
@@ -447,7 +381,7 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                   {isTogglingLive ? 'Đang đổi…' : data?.config.liveEnabled ? 'Tắt gửi thật' : 'Bật gửi thật'}
                 </button>
               </div>
-              <p className="text-xs text-slate-500">Tự động gia hạn liên tục, lưu trữ vĩnh viễn & 1-Click ủy quyền</p>
+              <p className="text-xs text-slate-500">Zalo OA và token được quản lý tập trung qua SMS Service / Portal</p>
             </div>
           </div>
           <div className="flex items-center gap-1">
@@ -478,9 +412,8 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
             { id: 'overview', label: 'Tổng quan & Trạng thái' },
             { id: 'routing', label: 'Danh sách Ops & Supplier', icon: <Phone className="w-3.5 h-3.5 shrink-0" /> },
             { id: 'database', label: 'Lưu Vĩnh Viễn (DB)', icon: <Database className="w-3.5 h-3.5 shrink-0" /> },
-            { id: 'update', label: 'Dán Token' },
             { id: 'logs', label: `Nhật ký sự kiện (${data?.logs?.length || 0})` },
-            { id: 'guide', label: 'Giải pháp triệt để' },
+            { id: 'guide', label: 'Quản lý tập trung' },
           ] as const).map((tab) => (
             <button
               key={tab.id}
@@ -617,66 +550,27 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                   <p className="text-slate-600">
                     Chi tiết: <strong className="font-mono">{data?.zaloMessage || 'Đang kiểm tra...'}</strong>
                   </p>
-                  {data?.stats?.tokenAgeHours !== undefined && (
-                    <p className="text-slate-500 text-[11px]">
-                      Tuổi của Access Token: <strong>{data.stats.tokenAgeHours} giờ</strong> (Hệ thống tự động gia hạn trước khi chạm mốc 25h).
-                    </p>
-                  )}
+                  <p className="text-slate-500 text-[11px]">Access Token do SMS Service / Portal quản lý; Test Bot không tự refresh hoặc lưu token cục bộ.</p>
                 </div>
               </div>
 
-              {/* 1-Click Fast Re-Auth Banner */}
-              <div className="p-4 bg-gradient-to-r from-blue-50 to-indigo-50 border border-blue-200 rounded-xl space-y-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-1.5 font-bold text-xs text-blue-900">
-                      <Zap className="w-4 h-4 text-amber-500 fill-amber-500" />
-                      Ủy Quyền 1-Click (Không cần vào API Explorer)
-                    </div>
-                    <p className="text-[11px] text-slate-600">
-                      Bấm nút để đăng nhập Zalo và xác nhận cấp quyền cho OA Đi Chung Express.
-                    </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                {[
+                  ['SMS Service', data?.smsGateway?.connected === true ? 'Đã kết nối' : data?.smsGateway?.connected === false ? 'Mất kết nối' : data?.smsGateway?.configured ? 'Đã cấu hình, chưa xác minh' : 'Chưa cấu hình'],
+                  ['Portal token provider', data?.tokenProviderAvailable ? 'Khả dụng' : 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE'],
+                  ['Zalo Access Token', data?.tokenValid === true ? 'Hợp lệ' : data?.tokenValid === false ? 'Không hợp lệ' : 'Chưa kiểm tra'],
+                ].map(([label, value]) => (
+                  <div key={label} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div className="text-slate-500">{label}</div>
+                    <div className="mt-1 break-words font-semibold text-slate-800">{value}</div>
                   </div>
-                  <a
-                    href="/api/zalo/oauth/login"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-colors shadow-xs flex items-center gap-1 shrink-0"
-                  >
-                    Ủy Quyền 1-Click <ExternalLink className="w-3.5 h-3.5" />
-                  </a>
-                </div>
+                ))}
+              </div>
 
-                {/* Important notice to prevent and fix -14003 */}
-                <div className="p-2.5 bg-white/80 rounded-lg border border-blue-100 text-[11px] text-slate-700 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-blue-950 flex items-center gap-1">
-                      <span>⚙️ Callback URL bắt buộc trên Zalo Developers:</span>
-                    </span>
-                    <button
-                      onClick={copyCallbackUrl}
-                      className="px-2 py-0.5 bg-blue-100 hover:bg-blue-200 text-blue-800 rounded font-semibold text-[10px] flex items-center gap-1 transition-colors cursor-pointer"
-                    >
-                      {copiedCallback ? (
-                        <>
-                          <Check className="w-3 h-3 text-emerald-600" />
-                          <span className="text-emerald-700">Đã chép!</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3 h-3" />
-                          <span>Chép URL</span>
-                        </>
-                      )}
-                    </button>
-                  </div>
-                  <div className="p-1.5 bg-slate-100 rounded font-mono text-[10.5px] text-slate-800 break-all select-all">
-                    {data?.oauth?.callbackUrl || `${window.location.origin}/api/zalo/oauth/callback`}
-                  </div>
-                  <p className="text-[10px] text-slate-500 leading-tight">
-                    * Nếu gặp lỗi <strong className="text-rose-600 font-mono">-14003: Invalid redirect uri</strong>: Mở <a href="https://developers.zalo.me/" target="_blank" rel="noreferrer" className="text-blue-600 underline font-semibold">Zalo Developers</a> &rarr; Ứng dụng &rarr; <strong>Cài đặt</strong> &rarr; mục <strong>Đăng nhập bằng Zalo / Official Account</strong> &rarr; dán Callback URL ở trên vào và bấm <strong>Lưu</strong>.
-                  </p>
-                </div>
+              <div className="rounded-xl border border-blue-200 bg-blue-50 p-4 text-xs text-blue-900">
+                <p className="font-bold">Quản trị token Zalo OA</p>
+                <p className="mt-1">Test Bot không còn đăng nhập OAuth, lưu token hoặc tự làm mới token.</p>
+                <a href="/call-monitoring/" className="mt-3 inline-flex rounded-lg bg-blue-700 px-3 py-2 font-bold text-white hover:bg-blue-800">Mở quản trị SMS Service / Portal</a>
               </div>
 
               {/* Grid Thông số */}
@@ -698,8 +592,8 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                   </div>
                   <p className="text-[10px] text-slate-500">
                     {data?.database?.connected
-                      ? 'Token an toàn khi Render ngủ hoặc redeploy'
-                      : 'Bấm tab "Lưu Vĩnh Viễn" để gắn DB miễn phí'}
+                      ? 'PostgreSQL lưu phiên hội thoại và dữ liệu CRM'
+                      : 'Cấu hình DATABASE_URL của Test Bot để lưu dữ liệu hội thoại.'}
                   </p>
                 </div>
 
@@ -726,16 +620,9 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                 </div>
 
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
-                  <span className="text-slate-500 font-medium">Access Token hiện hành</span>
-                  <div className="font-mono font-semibold text-slate-800 truncate">
-                    {data?.config.accessTokenMasked || 'Chưa có'}
-                  </div>
-                  <div className="flex items-center gap-1 text-[11px]">
-                    <span className={`w-1.5 h-1.5 rounded-full ${data?.tokenValid ? 'bg-emerald-500' : 'bg-rose-500'}`} />
-                    <span className={data?.tokenValid ? 'text-emerald-700' : 'text-rose-700 font-semibold'}>
-                      {data?.tokenValid ? 'Hợp lệ' : 'Không hợp lệ / Hết hạn'}
-                    </span>
-                  </div>
+                  <span className="text-slate-500 font-medium">Đơn vị sở hữu token</span>
+                  <div className="font-semibold text-slate-800">SMS Service / Portal</div>
+                  <div className="text-[11px] text-amber-700 font-semibold">{data?.tokenProviderAvailable ? 'Provider được cấu hình' : 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE'}</div>
                 </div>
 
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
@@ -950,25 +837,7 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                 )}
               </form>
 
-              {/* Action buttons */}
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('update')}
-                  className="flex-1 py-2 px-3 bg-slate-800 hover:bg-slate-900 text-white rounded-xl text-xs font-bold transition-colors shadow-xs"
-                >
-                  Dán & Cập nhật Token thủ công
-                </button>
-                <button
-                  type="button"
-                  onClick={handleRefreshNow}
-                  disabled={isUpdating}
-                  className="py-2 px-4 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition-colors flex items-center gap-1.5"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${isUpdating ? 'animate-spin' : ''}`} />
-                  Thử Refresh Token
-                </button>
-              </div>
+              <a href="/call-monitoring/" className="inline-flex rounded-xl border border-blue-200 px-3 py-2 text-xs font-bold text-blue-700 hover:bg-blue-50">Quản trị Zalo Token</a>
             </div>
           )}
 
@@ -986,13 +855,13 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                 <div className="space-y-1">
                   <p className="font-bold text-sm">
                     {data?.database?.connected
-                      ? 'Đã kết nối PostgreSQL: Token & Phiên chat được lưu vĩnh viễn!'
-                      : 'Chưa gắn DATABASE_URL: Token chỉ lưu trên RAM và file tạm'}
+                      ? 'Đã kết nối PostgreSQL: dữ liệu hội thoại được lưu trữ.'
+                      : 'Chưa gắn DATABASE_URL: một số dữ liệu hội thoại chỉ lưu trong RAM.'}
                   </p>
                   <p className="text-slate-600 leading-relaxed text-[11px]">
                     {data?.database?.connected
-                      ? 'Mỗi khi Zalo tự động gia hạn cặp Access/Refresh Token mới, mã sẽ được ghi trực tiếp vào PostgreSQL. Ngay cả khi Render sleep, restart hoặc redeploy, hệ thống vẫn duy trì token liên tục không bao giờ mất.'
-                      : 'Trên Render Free Tier, mỗi lần container restart hoặc sau 15 phút không có khách nhắn tin, ổ đĩa tạm bị xóa sạch. Nếu có PostgreSQL, dữ liệu không bao giờ bị mất.'}
+                      ? 'Token Zalo không được lưu trong PostgreSQL của Test Bot; SMS Service / Portal là đơn vị quản lý token.'
+                      : 'Một số dữ liệu chỉ lưu trong RAM cho đến khi cấu hình PostgreSQL.'}
                   </p>
                 </div>
               </div>
@@ -1000,11 +869,11 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
               {!data?.database?.connected && (
                 <div className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
                   <p className="font-bold text-slate-900 text-sm">
-                    🚀 Cách kích hoạt PostgreSQL miễn phí trên Render (1 phút):
+                    Cấu hình PostgreSQL cho Test Bot:
                   </p>
                   <ol className="list-decimal list-inside space-y-2 text-slate-700 text-[11px] leading-relaxed">
                     <li>
-                      Vào <strong>dashboard.render.com</strong> &rarr; Nhấn nút <strong>+ New</strong> (góc trên bên phải) &rarr; Chọn <strong>PostgreSQL</strong>.
+                      Vào <strong>bảng điều khiển hạ tầng</strong> &rarr; Nhấn nút <strong>+ New</strong> (góc trên bên phải) &rarr; Chọn <strong>PostgreSQL</strong>.
                     </li>
                     <li>
                       Đặt tên là <code className="bg-slate-200 px-1 rounded">dce-shipbot-db</code>, chọn <strong>Free Plan</strong> &rarr; Bấm <strong>Create Database</strong>.
@@ -1019,70 +888,12 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                       </div>
                     </li>
                     <li>
-                      Bấm <strong>Save Changes</strong>. Render sẽ tự động lưu token và phiên chat vĩnh viễn!
+                      Bấm <strong>Save Changes</strong> để lưu dữ liệu hội thoại của Test Bot.
                     </li>
                   </ol>
                 </div>
               )}
             </div>
-          )}
-
-          {/* TAB 3: UPDATE TOKEN */}
-          {activeTab === 'update' && (
-            <form onSubmit={handleUpdateToken} className="space-y-4 text-xs">
-              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 leading-relaxed">
-                <p className="font-bold mb-1">💡 Hướng dẫn lấy Token từ Zalo Developers trong 30 giây:</p>
-                <ol className="list-decimal list-inside space-y-1 text-slate-700 text-[11px]">
-                  <li>
-                    Truy cập trang{' '}
-                    <a
-                      href="https://developers.zalo.me/tools/explorer"
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-blue-600 font-bold underline inline-flex items-center gap-0.5"
-                    >
-                      API Explorer Zalo <ExternalLink className="w-3 h-3" />
-                    </a>
-                  </li>
-                  <li>Chọn: Version 4 | Loại: <strong>OA Access Token</strong></li>
-                  <li>Chọn Ứng dụng: <strong>Đi Chung Express</strong> | Chọn OA: <strong>Dịch vụ hàng hóa Đi Chung</strong></li>
-                  <li>Nhấn nút <strong>Tạo Access Token</strong> hoặc copy ô <strong>Access token</strong> & <strong>Refresh token</strong> dán vào form bên dưới.</li>
-                </ol>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="font-bold text-slate-700">Access Token mới (Bắt buộc nếu token cũ hết hạn):</label>
-                <textarea
-                  value={accessTokenInput}
-                  onChange={(e) => setAccessTokenInput(e.target.value)}
-                  placeholder="Dán mã Access Token bắt đầu bằng x9xDJ... vào đây"
-                  rows={3}
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="font-bold text-slate-700">Refresh Token mới (Tùy chọn - khuyên dùng để tự động gia hạn):</label>
-                <input
-                  type="text"
-                  value={refreshTokenInput}
-                  onChange={(e) => setRefreshTokenInput(e.target.value)}
-                  placeholder="Dán mã Refresh Token bắt đầu bằng PZ7g0..."
-                  className="w-full px-3 py-2 text-xs font-mono border border-slate-300 rounded-xl focus:ring-2 focus:ring-blue-500 focus:outline-hidden"
-                />
-              </div>
-
-              <div className="flex gap-2 pt-2">
-                <button
-                  type="submit"
-                  disabled={isUpdating}
-                  className="flex-1 py-2.5 px-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors shadow-xs flex items-center justify-center gap-2"
-                >
-                  {isUpdating ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Key className="w-4 h-4" />}
-                  Lưu & Kích Hoạt Ngay
-                </button>
-              </div>
-            </form>
           )}
 
           {/* TAB 4: LOGS */}
@@ -1141,48 +952,15 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
             </div>
           )}
 
-          {/* TAB 5: GUIDE */}
           {activeTab === 'guide' && (
-            <div className="space-y-3 text-xs text-slate-700 leading-relaxed">
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
-                <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                  <Database className="w-4 h-4 text-emerald-600" />
-                  1. Giải pháp triệt để: Gắn PostgreSQL miễn phí trên Render
-                </div>
-                <p className="text-slate-600">
-                  Đây là cách triệt để nhất để không bao giờ bị đứt chuỗi token. Render cung cấp 1 cơ sở dữ liệu PostgreSQL hoàn toàn miễn phí. Khi có PostgreSQL, token tự động cập nhật và duy trì liên tục vĩnh viễn.
-                </p>
+            <section className="space-y-3 text-xs text-slate-700 leading-relaxed">
+              <div className="rounded-xl border border-blue-200 bg-blue-50 p-4">
+                <h4 className="font-bold text-slate-900">Quản lý token Zalo OA</h4>
+                <p className="mt-2">SMS Service / Portal là chủ sở hữu Access Token và Refresh Token. Test Bot không thực hiện OAuth refresh, không lưu token trong PostgreSQL hoặc file cục bộ.</p>
+                <p className="mt-2">API đọc Access Token của Portal chưa được xác nhận trong hợp đồng hiện có. Vì vậy gửi tin Zalo thật sẽ báo <code>PORTAL_TOKEN_PROVIDER_UNAVAILABLE</code> cho đến khi API đọc token được triển khai và cấu hình xác nhận.</p>
+                <a href="/call-monitoring/" className="mt-3 inline-flex rounded-lg bg-blue-700 px-3 py-2 font-bold text-white">Mở quản trị SMS Service / Portal</a>
               </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
-                <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                  <Zap className="w-4 h-4 text-blue-600" />
-                  2. Cơ chế Ủy Quyền 1-Click (OAuth Login URL)
-                </div>
-                <p className="text-slate-600">
-                  Tại Zalo Developers &rarr; Cài đặt &rarr; Official Account: Bạn thêm URL callback:
-                </p>
-                <div className="flex items-center gap-2 p-1.5 bg-slate-200 rounded font-mono text-[11px]">
-                  <span className="truncate">{window.location.origin}/api/zalo/oauth/callback</span>
-                  <button onClick={copyCallbackUrl} className="text-blue-600 hover:text-blue-800">
-                    {copiedCallback ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-                <p className="text-slate-600 mt-1">
-                  Mỗi khi cần cấp quyền, chỉ cần bấm link 1-Click, không cần mở API Explorer copy chuỗi token thủ công.
-                </p>
-              </div>
-
-              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
-                <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                  <Terminal className="w-4 h-4 text-slate-700" />
-                  3. Cơ chế tự động làm mới chủ động (Proactive Refresh)
-                </div>
-                <p className="text-slate-600">
-                  ShipBot được trang bị cơ chế tự động quét sau mỗi 18 tiếng (trước khi token chạm ngưỡng 25 tiếng) để tự động đổi lấy cặp token mới. Token luôn luôn mới và không bao giờ bị chết.
-                </p>
-              </div>
-            </div>
+            </section>
           )}
         </div>
 

@@ -1,0 +1,44 @@
+diff --git a/provider/zalo.js b/provider/zalo.js
+index 8788030..fd07d52 100644
+--- a/provider/zalo.js
++++ b/provider/zalo.js
+@@ -76,10 +76,10 @@ const refreshAccessToken = async (oa_id, refreshToken) => {
+ 
+     if (authRes.access_token) {
+         const update = { oa_id, access_token: authRes.access_token, refresh_token: authRes.refresh_token };
+-        console.log(update);
++        console.log('Zalo OAuth tokens updated for OA', oa_id); // Do not log tokens
+         await ZaloOA.findOneAndUpdate({ oa_id }, update, {upsert: true});
+     } else {
+-        console.error(authRes);
++        console.error('Zalo OAuth refresh failed for OA', oa_id, 'code', authRes?.error);
+     }
+ }
+ 
+diff --git a/tasks/zalo_token.js b/tasks/zalo_token.js
+index 29743f6..0786382 100644
+--- a/tasks/zalo_token.js
++++ b/tasks/zalo_token.js
+@@ -6,7 +6,13 @@ const updateRefreshToken = async () => {
+     const allOA = await ZaloOA.find();
+     if (allOA.length) {
+         for (oa of allOA) {
+-            console.log(oa);
++            // Check every 4h; refresh only when the last token update is >=20h old.
++            const updated = new Date(oa.updatedAt).getTime();
++            if (!Number.isFinite(updated)) {
++                console.error('Skipping OA with unknown token age');
++                continue;
++            }
++            if (Date.now() - updated < 20 * 60 * 60 * 1000) continue;
+             await zalo.refreshAccessToken(oa.oa_id, oa.refresh_token);
+         };
+     } else {
+@@ -15,5 +21,5 @@ const updateRefreshToken = async () => {
+ }
+ 
+ 
+-scheduler.add('0 0 * * *', updateRefreshToken, { env: 'prod dev' })
++scheduler.add('0 */4 * * *', updateRefreshToken, { env: 'pro prod dev' })
+ // scheduler.add('* * * * *', updateRefreshToken, { env: 'loc' })
+\ No newline at end of file

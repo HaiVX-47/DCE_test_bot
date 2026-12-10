@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT_DIR } from '../config/paths';
-import { liveZalo, setZaloLive, tokenMode } from "../config/env";
+import { liveZalo, setZaloLive } from "../config/env";
 import {
   calculateDCExpressPriceFromShippingInfo,
   DEFAULT_STANDARD_ROUTES,
@@ -9,7 +9,6 @@ import {
   formatVnd,
 } from '../modules/pricing/engine';
 import { databaseState } from './connection';
-import { tokenState } from '../modules/zalo/state';
 import { zaloUserSessions } from '../chatbot/conversation/state';
 import { inMemoryCustomers, inMemoryMessages } from '../modules/customer/state';
 import { inMemoryOrders } from '../modules/booking/state';
@@ -37,30 +36,7 @@ export async function initDatabaseAndRestore() {
       );
     }
 
-    // 1. Restore tokens from PostgreSQL
-    if (tokenMode === "local_owner") {
-    const tokenRes = await databaseState.dbPool.query(`SELECT access_token, refresh_token, updated_at FROM zalo_auth WHERE id = 'default' LIMIT 1`);
-    if (tokenRes.rows.length > 0) {
-      const row = tokenRes.rows[0];
-      if (row.access_token) tokenState.currentZaloAccessToken = row.access_token;
-      if (row.refresh_token) tokenState.currentZaloRefreshToken = row.refresh_token;
-      if (row.updated_at) tokenState.lastTokenRefreshTimestamp = new Date(row.updated_at).getTime();
-      console.log('[Database] Successfully restored active Zalo tokens from PostgreSQL!');
-    } else if (tokenState.currentZaloAccessToken || process.env.ZALO_OA_ACCESS_TOKEN) {
-      // First boot with new DB: Seed DB with the current active token!
-      const initialAccess = tokenState.currentZaloAccessToken || process.env.ZALO_OA_ACCESS_TOKEN || '';
-      const initialRefresh = tokenState.currentZaloRefreshToken || process.env.ZALO_REFRESH_TOKEN || '';
-      await databaseState.dbPool.query(`
-        INSERT INTO zalo_auth (id, access_token, refresh_token, updated_at)
-        VALUES ('default', $1, $2, NOW())
-        ON CONFLICT (id) DO NOTHING;
-      `, [initialAccess, initialRefresh]);
-      console.log('[Database] Seeded initial Zalo tokens into PostgreSQL from environment.');
-    }
-
-    }
-
-    // 2. Restore active sessions from PostgreSQL (skip sessions expired past 24h fixed window)
+    // 1. Restore active sessions from PostgreSQL (skip sessions expired past 24h fixed window)
     const { CHAT_SESSION_TTL_MS } = await import('../chatbot/conversation/state');
     const { isSessionExpired24h } = await import('../chatbot/conversation/service');
     const nowRestore = Date.now();

@@ -406,7 +406,7 @@ export default function App() {
 
       {/* Main App Workspace */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-3 sm:p-5 lg:p-6 print:hidden">
-        <nav aria-label="Khu vực chat" className="mb-4 grid grid-cols-2 gap-2 rounded-2xl border border-slate-200 bg-white p-2 shadow-sm">
+        <nav aria-label="Khu vực chat" className="mb-4 grid grid-cols-1 gap-2 rounded-2xl sm:grid-cols-3 border border-slate-200 bg-white p-2 shadow-sm">
           {WORKSPACES.map((workspace) => {
             const active = (isExperimentMode ? 'main_test' : 'zalo_live') === workspace.id;
             return <button
@@ -420,6 +420,7 @@ export default function App() {
                 : 'bg-slate-50 text-slate-700 hover:bg-slate-100')}
             >{workspace.label}</button>;
           })}
+          <a href="/call-monitoring/" className="flex min-h-11 items-center rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-800 transition-colors hover:bg-sky-100 sm:text-sm">Call Monitoring</a>
         </nav>
 
         {/* Each workspace has its own chat context; only workspace 1 reads/sends CRM messages. */}

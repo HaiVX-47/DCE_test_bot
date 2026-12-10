@@ -1,11 +1,10 @@
 import './src/config/env';
 import express from 'express';
 import path from 'node:path';
-import { port, host, liveZalo, allowRefresh, tokenMode, databaseEnabled } from './src/config/env';
+import { port, host, liveZalo, tokenMode, databaseEnabled } from './src/config/env';
 import { ROOT_DIR } from './src/config/paths';
 import { initPool, databaseState } from './src/database/connection';
 import { initDatabaseAndRestore } from './src/database/bootstrap';
-import { loadTokenCache, startTokenRefreshJob } from './src/modules/zalo/token-manager';
 import { loadSessionsCache, startSessionCleanup } from './src/chatbot/conversation/service';
 import { router as zaloRouter } from './src/modules/zalo/routes';
 import { router as customerRouter } from './src/modules/customer/routes';
@@ -22,19 +21,27 @@ import { createDispatchRouter } from './src/orchestrator/routes';
 import { messageRouter } from './src/modules/zalo/webhook';
 import { formsRouter } from './src/modules/forms/routes';
 import { expressBasicRouter } from './src/chatbot/express-basic/routes';
+import { createCallMonitoringService } from './call-monitoring-service/src/service.js';
+import { createCallMonitoringRouter } from './src/modules/call-monitoring/routes';
+import { loadCallMonitoringConfig } from './src/modules/call-monitoring/config';
 async function main() {
   validateConfiguration();
   if (databaseEnabled) {
     await initPool();
     await initDatabaseAndRestore();
   }
-  loadTokenCache();
   loadSessionsCache();
+  const callMonitoringConfig = loadCallMonitoringConfig();
+  const callMonitoring = createCallMonitoringService({ config: callMonitoringConfig });
   const app = express();
   app.disable('x-powered-by');
   app.set('case sensitive routing', true);
   // Public access is disabled by default. Authentication before all routes in live mode.
   app.use(accessGuard);
+  // Call Monitoring token-admin consumes the request stream itself, so mount
+  // its router before the global JSON parser. accessGuard remains in force.
+  app.use('/call-monitoring/api', createCallMonitoringRouter(callMonitoring));
+  app.use('/call-monitoring', express.static(callMonitoringConfig.webDir, { index: 'index.html', fallthrough: true }));
   app.use(formsRouter);
   app.use(express.json({
     limit: '25mb',
@@ -61,13 +68,26 @@ async function main() {
   });
   startSessionCleanup();
   startHumanPauseCleanup();
-  if (allowRefresh) startTokenRefreshJob();
   const server = app.listen(port, host, () => {
     console.log(`[dev_bot] http://${host}:${port} | Zalo live=${liveZalo} | token=${tokenMode} | DB=${Boolean(databaseState.dbPool)}`);
+    void callMonitoring.start().catch(error => {
+      console.error('[Call Monitoring] Startup failed:', error?.message || error);
+    });
   });
+  let shuttingDown = false;
   for (const signal of ['SIGINT', 'SIGTERM'] as const) process.on(signal, () => {
-    server.close(() => { void databaseState.dbPool?.end().finally(() => process.exit(0)); if (!databaseState.dbPool) process.exit(0); });
-    setTimeout(() => process.exit(0), 3000).unref();
+    if (shuttingDown) return;
+    shuttingDown = true;
+    const forceExit = setTimeout(() => process.exit(1), 5000);
+    forceExit.unref();
+    server.close(() => {
+      void (async () => {
+        await callMonitoring.stop();
+        if (databaseState.dbPool) await databaseState.dbPool.end();
+        clearTimeout(forceExit);
+        process.exit(0);
+      })().catch(error => { console.error('[Shutdown]', error?.message || error); process.exit(1); });
+    });
   });
 }
 main().catch(async error => { console.error('[Startup failed]', error?.message); await databaseState.dbPool?.end(); process.exit(1); });

@@ -1,8 +1,7 @@
 import { liveZalo } from "../../../config/env";
-import { tokenState } from '../state';
+import { getPortalAccessToken } from '../portal-token-provider';
 import { logZaloEvent } from '../events';
 import { markBotSentMessage, markBotSentMessageId } from './outbound-tracking';
-import { refreshZaloAccessToken } from '../token-manager';
 import { canSendZaloOA, type TestSendContext } from './policy';
 import { sendZaloOATextRequest, type ZaloSendPurpose } from './client';
 
@@ -14,11 +13,10 @@ export async function sendZaloOAReplyWithMeta(
 ): Promise<{ success: boolean; messageId?: string }> {
   if (!canSendZaloOA(userId, context)) { console.info(context ? '[ZALO_TEST_SEND_BLOCKED]' : `[Zalo DRY RUN] outbound skipped user=${userId}; live_send_disabled=true`); return { success: false }; }
   if (context) console.info('[ZALO_TEST_SEND] session-scoped outbound request');
-  const token = tokenState.currentZaloAccessToken || process.env.ZALO_OA_ACCESS_TOKEN || '';
-  if (!token) {
-    const msg = 'ZALO_OA_ACCESS_TOKEN bị trống, không thể gửi tin nhắn';
-    logZaloEvent('error', msg);
-    console.warn(`[Zalo OA] ${msg}`);
+  let token = '';
+  try { token = await getPortalAccessToken(); }
+  catch (error: any) {
+    logZaloEvent('error', error?.message === 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE' ? 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE' : `Portal token provider error: ${error?.message || 'unknown'}`);
     return { success: false };
   }
 
@@ -31,14 +29,19 @@ export async function sendZaloOAReplyWithMeta(
     let data = await res.json();
     if (!context) console.log('[Zalo OA] Send response:', data);
 
-    // If token expired (error code -216 or token expired message), attempt auto-refresh and retry once
-    if (data?.error === -216 || data?.error === -204 || data?.error === -205 || (typeof data?.message === 'string' && data.message.toLowerCase().includes('token'))) {
-      logZaloEvent('token_refresh', 'Access Token hết hạn (-216), hệ thống đang thử tự động làm mới...');
-      const newToken = await refreshZaloAccessToken();
-      if (newToken) {
-        res = await callZaloApi(newToken);
-        data = await res.json();
-        if (!context) console.log('[Zalo OA] Retry response after refresh:', data);
+    // Only retry a definite invalid/expired-token response, and only when the
+    // Portal now returns a different token. Never refresh locally or retry an
+    // uncertain transport result.
+    if (data?.error === -216) {
+      try {
+        const latestToken = await getPortalAccessToken();
+        if (latestToken !== token) {
+          token = latestToken;
+          res = await callZaloApi(token);
+          data = await res.json();
+        }
+      } catch (error: any) {
+        logZaloEvent('error', `Portal token provider error after rejection: ${error?.message || 'unknown'}`);
       }
     }
 

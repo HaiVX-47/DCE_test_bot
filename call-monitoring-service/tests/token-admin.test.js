@@ -1,0 +1,70 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { createTokenAdmin } from '../src/admin/token-admin.js';
+import { SmsServiceMonitor } from '../src/sms-service-monitor.js';
+import { makeConfig } from '../src/config.js';
+
+const config = makeConfig({
+  ZBS_TOKEN_MODE: 'sms_service',
+  TOKEN_ADMIN_ENABLED: 'true',
+  TOKEN_ADMIN_PASSWORD: 'demo-password-20-characters',
+  SMS_SERVICE_ADMIN_CLIENT_KEY: 'demo-admin-api-key',
+  SMS_SERVICE_CLIENT_KEY: 'demo-send-key',
+  SMS_SERVICE_ZALO_OA: '2840467027793020679',
+  SMS_SERVICE_CHECK_INTERVAL_HOURS: '4',
+});
+const tokens = { access_token: 'demo-access-token-very-long', refresh_token: 'demo-refresh-token-very-long' };
+function req(body, { origin } = {}) {
+  const stream = Readable.from([Buffer.from(JSON.stringify(body))]);
+  stream.headers = { 'content-type': 'application/json', host: '127.0.0.1:3001', ...(origin ? { origin } : {}) };
+  stream.socket = { remoteAddress: '127.0.0.1' };
+  return stream;
+}
+const input = { oa_id: '2840467027793020679', oa_name: 'Dichung', ...tokens,
+  adminPassword: config.tokenAdminPassword, confirmReplace: true };
+
+test('manual OA token replacement requires password + confirmation; forwards to production API without returning tokens', async () => {
+  let count = 0;
+  const admin = createTokenAdmin({ config, fetchImpl: async(url, options) => {
+    count++;
+    assert.equal(String(url), config.smsServiceAdminUrl);
+    assert.equal(options.headers.client, config.smsServiceAdminClientKey);
+    assert.deepEqual(JSON.parse(options.body), {
+      oa_id: input.oa_id, oa_name: input.oa_name, ...tokens,
+    });
+    return { ok: true, status: 200, json: async () => ({}) };
+  } });
+  assert.equal(admin.publicStatus().configured, true);
+  await assert.rejects(admin.update(req({ ...input, adminPassword: 'wrong' })), /Mật khẩu/);
+  await assert.rejects(admin.update(req({ ...input, confirmReplace: false })), /xác nhận/);
+  await assert.rejects(admin.update(req({ ...input, oa_id: '4173857301537317665' })), /OA ID/);
+  assert.equal(count, 0);
+  const result = await admin.update(req(input, { origin: 'http://127.0.0.1:3001' }));
+  assert.equal(result.ok, true);
+  assert.equal(count, 1);
+  assert.doesNotMatch(JSON.stringify({ result, status: admin.publicStatus() }), /demo-access-token|demo-refresh-token|demo-admin-api-key|demo-password/);
+});
+
+test('manual OA token replacement rejects cross-site browser origin', async () => {
+  const admin = createTokenAdmin({ config, fetchImpl: async () => { throw Error('network must not be called'); } });
+  await assert.rejects(admin.update(req(input, { origin: 'https://attacker.example' })), /origin/);
+});
+
+test('SMS Service 4h check is safe and never sends a template or reads/refreshes tokens', async () => {
+  let count = 0;
+  const monitor = new SmsServiceMonitor({ config, fetchImpl: async(url, options) => {
+    count++;
+    assert.equal(url, config.smsServiceUrl);
+    assert.equal(options.headers.client, config.smsServiceClientKey);
+    const body = JSON.parse(options.body);
+    assert.deepEqual(body, { phone: '0000000000' });
+    assert.equal(body.template, undefined);
+    assert.equal(options.headers.access_token, undefined);
+    return { ok: false, status: 400, json: async () => ({ error: { message: 'must provide template code or content' } }) };
+  } });
+  assert.equal(await monitor.check(), true);
+  assert.equal(count, 1);
+  assert.equal(monitor.status.intervalHours, 4);
+  assert.equal(monitor.status.kind, 'gateway-check-only');
+});

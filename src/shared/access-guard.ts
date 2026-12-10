@@ -13,11 +13,11 @@ export function validateConfiguration() {
   if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSCODE?.trim()) {
     console.warn('[Config] ADMIN_PASSCODE is missing. Admin APIs are locked.');
   }
-  if (!['disabled', 'access_only', 'local_owner'].includes(tokenMode)) {
+  if (!['disabled', 'access_only', 'portal_managed'].includes(tokenMode)) {
     throw new Error('Unknown runtime.zalo.tokenMode');
   }
-  if (liveZalo && (tokenMode === 'disabled' || !process.env.ZALO_APP_ID)) {
-    console.warn('[Config] ZALO_APP_ID missing while liveZalo=true; OAuth/refresh disabled until configured.');
+  if (liveZalo && tokenMode === 'disabled') {
+    console.warn('[Config] Zalo token provider is disabled while live sending is enabled.');
   }
   if (databaseEnabled) {
     const url = new URL(process.env.DATABASE_URL || '');
@@ -51,6 +51,8 @@ export function isAdminAuthorized(req: Request): boolean {
 }
 
 function requiresAdminAuth(pathNormalized: string): boolean {
+  if (pathNormalized.startsWith('/call-monitoring/api/')) return true;
+
   if (
     pathNormalized.startsWith('/api/crm') ||
     pathNormalized.startsWith('/api/config') ||
@@ -88,20 +90,10 @@ export function accessGuard(
 ) {
   const p = req.path.toLowerCase().replace(/\/+$/, '') || '/';
 
-  if (
-    /^\/api\/zalo\/(oauth\/|refresh-now|update-token)/.test(p) &&
-    (!liveZalo || tokenMode !== 'local_owner')
-  ) {
-    return res.status(403).json({
-      error: 'Token owner actions disabled',
-    });
-  }
-
   // Zalo redirects the browser directly to this one-time callback, so it
   // cannot carry the CRM passcode header. The route itself requires a live,
   // unexpired OAuth state issued by /login.
-  const oneTimeZaloOAuthCallback = p === '/api/zalo/oauth/callback';
-  if (requiresAdminAuth(p) && !oneTimeZaloOAuthCallback && !isAdminAuthorized(req)) {
+  if (requiresAdminAuth(p) && !isAdminAuthorized(req)) {
     if (!adminPasscode) {
       return res.status(503).json({
         error: 'ADMIN_AUTH_NOT_CONFIGURED',

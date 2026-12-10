@@ -6,14 +6,11 @@ dotenv.config({ path: path.join(ROOT_DIR, '.env') });
 
 export let liveZalo = runtime.zalo.live;
 export const tokenMode = runtime.zalo.tokenMode;
-export let allowRefresh = tokenMode === 'local_owner' && runtime.zalo.refresh;
 
 export function setZaloLive(enabled: boolean): void {
   runtime.zalo.live = enabled;
   liveZalo = enabled;
-  // The live switch gates outbound customer messages only; token maintenance
-  // remains available while sending is disabled.
-  allowRefresh = tokenMode === 'local_owner' && runtime.zalo.refresh;
+  // Token refresh is owned by SMS Service / Portal.
 }
 export const port = Number(process.env.PORT || 2700);
 export const host = (process.env.HOST || runtime.host || '0.0.0.0').trim();

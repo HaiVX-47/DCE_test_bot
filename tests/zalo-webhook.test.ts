@@ -292,7 +292,7 @@ test('relayed #test creates an isolated sandbox and duplicate message IDs stay d
 test('Compose attaches only the app to the shared relay network and deploy ensures that network exists', async () => {
   const compose = await readFile(new URL('../docker-compose.yml', import.meta.url), 'utf8');
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
-  assert.match(compose, /"2701:2700"/u);
+  assert.match(compose, /"2700:2700"/u);
   assert.match(compose, /pg_data:/u);
   assert.match(compose, /@postgres:2732/u);
   assert.match(compose, /ADMIN_PASSCODE: \$\{ADMIN_PASSCODE:-\}/u);
@@ -300,12 +300,12 @@ test('Compose attaches only the app to the shared relay network and deploy ensur
   assert.match(compose, /GEMINI_API_KEY: \$\{GEMINI_API_KEY:-\}/u);
   assert.match(compose, /ZALO_APP_ID: \$\{ZALO_APP_ID:-\}/u);
   assert.match(compose, /ZALO_APP_SECRET: \$\{ZALO_APP_SECRET:-\}/u);
-  assert.match(compose, /ZALO_OA_ACCESS_TOKEN: \$\{ZALO_OA_ACCESS_TOKEN:-\}/u);
-  assert.match(compose, /ZALO_REFRESH_TOKEN: \$\{ZALO_REFRESH_TOKEN:-\}/u);
+  assert.doesNotMatch(compose, /ZALO_OA_ACCESS_TOKEN|ZALO_REFRESH_TOKEN/u);
   assert.match(compose, /ZALO_TEST_OPEN: \$\{ZALO_TEST_OPEN:-false\}/u);
   assert.match(compose, /ZALO_WEBHOOK_RELAY_SECRET: \$\{ZALO_WEBHOOK_RELAY_SECRET:-\}/u);
   assert.match(compose, /ZALO_WEBHOOK_RELAY_ONLY: \$\{ZALO_WEBHOOK_RELAY_ONLY:-true\}/u);
   assert.match(compose, /dce-test-bot-relay/u);
+  assert.doesNotMatch(compose, /CALL_MONITORING_INTERNAL_URL|^  call-monitoring:/mu);
   assert.match(compose, /external: true[\s\S]*?name: dce-webhook-relay/u);
   const postgresConfig = compose.split('  app:')[0];
   assert.doesNotMatch(postgresConfig, /dce-webhook-relay/u);

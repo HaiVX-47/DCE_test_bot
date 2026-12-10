@@ -19,3 +19,18 @@ coverage
 .DS_Store
 REF. DOC
 
+
+# Call Monitoring secrets and runtime state
+call-monitoring-service/.env
+call-monitoring-service/.env.*
+!call-monitoring-service/.env.example
+call-monitoring-service/runtime/*
+!call-monitoring-service/runtime/.gitkeep
+!call-monitoring-service/runtime/service.env.example
+call-monitoring-service/secrets/**
+call-monitoring-service/data/**
+call-monitoring-service/data/zbs-runtime-state.json
+call-monitoring-service/data/zbs-runtime-state.json.tmp
+call-monitoring-service/logs/**
+call-monitoring-service/node_modules/**
+call-monitoring-service/.git/**

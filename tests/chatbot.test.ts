@@ -12,7 +12,6 @@ import { dispatchStep, newDispatch } from '../src/chatbot/workflows/dispatch';
 import { parseVietnameseMoney } from '../src/modules/pricing/quotes';
 import { calculateDCExpressPriceFromShippingInfo } from '../src/modules/pricing/engine';
 import { sendZaloOAReply } from '../src/modules/zalo/messaging/sender';
-import { refreshZaloAccessToken } from '../src/modules/zalo/token-manager';
 import { validateConfiguration } from '../src/shared/access-guard';
 
 test('DCE pipeline works without AI key', async () => {
@@ -32,7 +31,7 @@ test('dispatch engine starts in collection state; rejects wrong partner', async 
   await assert.rejects(() => dispatchStep(first.session,'CSDT','500k'));
 });
 test('price engine uses source calculator', () => { assert.equal(parseVietnameseMoney('450k'),450000); const result=calculateDCExpressPriceFromShippingInfo({}); assert.equal(result.hasStandardPrice,false); });
-test('safe defaults do not send or refresh Zalo', async () => { validateConfiguration(); assert.equal(await sendZaloOAReply('test','hello'),false); assert.equal(await refreshZaloAccessToken(),null); });
+test('safe defaults do not send Zalo without an explicitly confirmed Portal token provider', async () => { validateConfiguration(); assert.equal(await sendZaloOAReply('test','hello'),false); });
 
 
 test('production configuration warns when ADMIN_PASSCODE is absent without logging a secret', () => {
@@ -63,10 +62,9 @@ test('production configuration warns when ADMIN_PASSCODE is absent without loggi
 test('environment template includes the explicit test-user allowlist and safe live defaults', () => {
   const content = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
   const keys = [...content.matchAll(/^([A-Z_]+)=/gm)].map(match => match[1]);
-  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ADMIN_PASSCODE', 'ZALO_TEST_OPEN', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_OA_ACCESS_TOKEN', 'ZALO_REFRESH_TOKEN', 'ZALO_WEBHOOK_RELAY_ONLY', 'ZALO_WEBHOOK_RELAY_SECRET']);
+  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ADMIN_PASSCODE', 'ZALO_TEST_OPEN', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_WEBHOOK_RELAY_ONLY', 'ZALO_WEBHOOK_RELAY_SECRET', 'PORTAL_TOKEN_ENDPOINT', 'PORTAL_TOKEN_CLIENT_KEY', 'PORTAL_TOKEN_OA_ID', 'PORTAL_TOKEN_API_CONFIRMED', 'PORTAL_TOKEN_TIMEOUT_MS']);
   assert.equal(databaseEnabled, Boolean(process.env.DATABASE_URL?.trim()));
   assert.equal(runtime.zalo.live, false);
-  assert.equal(runtime.zalo.refresh, false);
 });
 
 

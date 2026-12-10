@@ -1,0 +1,70 @@
+name: zalo-call-monitor
+
+services:
+  pbx-prepare:
+    build:
+      context: .
+      dockerfile: Dockerfile.ssh
+    image: zalo-call-monitor-ssh:local
+    env_file:
+      - ./.env
+    volumes:
+      - ./secrets/ssh:/ssh:ro
+      - ./scripts/pbx-prepare.sh:/scripts/pbx-prepare.sh:ro
+    entrypoint: ["/bin/bash", "/scripts/pbx-prepare.sh"]
+    restart: "no"
+
+  ami-tunnel:
+    image: zalo-call-monitor-ssh:local
+    build:
+      context: .
+      dockerfile: Dockerfile.ssh
+    env_file:
+      - ./.env
+    volumes:
+      - ./secrets/ssh:/ssh:ro
+      - ./scripts/ami-tunnel-docker.sh:/scripts/ami-tunnel-docker.sh:ro
+    entrypoint: ["/bin/bash", "/scripts/ami-tunnel-docker.sh"]
+    depends_on:
+      pbx-prepare:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "nc -w 3 127.0.0.1 5041 </dev/null | grep -q 'Asterisk Call Manager/'"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  call-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: zalo-call-monitor:local
+    init: true
+    env_file:
+      - ./.env
+      - ./runtime/service.env
+    environment:
+      HTTP_BIND_HOST: "0.0.0.0"
+      AMI_HOST: ami-tunnel
+      AMI_PORT: "5041"
+      AMI_TUNNEL_AUTO_START: "false"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    ports:
+      - "127.0.0.1:${HOST_PORT:-26302}:3001"
+    depends_on:
+      pbx-prepare:
+        condition: service_completed_successfully
+      ami-tunnel:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
