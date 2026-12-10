@@ -86,7 +86,6 @@ services:
     restart: "no"
 
   call-monitoring-ami-tunnel:
-    profiles: ["call-monitoring"]
     image: dce-test-call-monitoring-ssh:local
     build:
       context: ./call-monitoring-service
@@ -98,9 +97,6 @@ services:
       - ./call-monitoring-service/secrets/ssh:/ssh:ro
       - ./call-monitoring-service/scripts/ami-tunnel-docker.sh:/scripts/ami-tunnel-docker.sh:ro
     entrypoint: ["/bin/bash", "/scripts/ami-tunnel-docker.sh"]
-    depends_on:
-      call-monitoring-pbx-prepare:
-        condition: service_completed_successfully
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "nc -w 3 127.0.0.1 5041 </dev/null | grep -q 'Asterisk Call Manager/'"]

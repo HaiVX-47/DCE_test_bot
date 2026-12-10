@@ -94,6 +94,7 @@ jobs:
                 || docker network inspect dce-webhook-relay >/dev/null
             fi
             $COMPOSE up -d postgres
+            $COMPOSE up -d --build --wait --wait-timeout 90 call-monitoring-ami-tunnel
             $COMPOSE pull app
             $COMPOSE up -d --no-deps --no-build app
             healthy=0
