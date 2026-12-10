@@ -15,7 +15,7 @@ import { router as paymentRouter } from './src/modules/payment/routes';
 import { router as asteriskRouter } from './src/modules/asterisk/routes';
 import { router as dbRouter } from './src/database/routes';
 import { router as systemRouter } from './src/shared/system-routes';
-import { accessGuard, validateConfiguration } from './src/shared/access-guard';
+import { validateConfiguration } from './src/shared/access-guard';
 import { startHumanPauseCleanup } from './src/chatbot/conversation/handover/pause';
 import { createDispatchRouter } from './src/orchestrator/routes';
 import { messageRouter } from './src/modules/zalo/webhook';
@@ -24,22 +24,35 @@ import { expressBasicRouter } from './src/chatbot/express-basic/routes';
 import { createCallMonitoringService } from './call-monitoring-service/src/service.js';
 import { createCallMonitoringRouter } from './src/modules/call-monitoring/routes';
 import { loadCallMonitoringConfig } from './src/modules/call-monitoring/config';
+import { loadTokenCache, startTokenRefreshJob, stopTokenRefreshJob } from './src/modules/zalo/token-manager';
+import { configurePortalTokenWriter, restoreSharedTokenStatus, updateSharedTokens, type SharedTokenPair } from './src/modules/zalo/shared-token-manager';
 async function main() {
   validateConfiguration();
   if (databaseEnabled) {
     await initPool();
     await initDatabaseAndRestore();
   }
+  loadTokenCache();
+  restoreSharedTokenStatus();
   loadSessionsCache();
   const callMonitoringConfig = loadCallMonitoringConfig();
-  const callMonitoring = createCallMonitoringService({ config: callMonitoringConfig });
+  const callMonitoring = createCallMonitoringService({
+    config: callMonitoringConfig,
+    onUpdateTokens: (pair: SharedTokenPair) => updateSharedTokens(pair, 'manual'),
+  });
+  configurePortalTokenWriter(async pair => {
+    const result = await callMonitoring.tokenAdmin.writeTokenToPortal(pair);
+    return {
+      ok: result.ok,
+      ...(result.updatedAt ? { updatedAt: result.updatedAt } : {}),
+      ...(result.message ? { message: result.message } : {}),
+    };
+  });
   const app = express();
   app.disable('x-powered-by');
   app.set('case sensitive routing', true);
-  // Public access is disabled by default. Authentication before all routes in live mode.
-  app.use(accessGuard);
   // Call Monitoring token-admin consumes the request stream itself, so mount
-  // its router before the global JSON parser. accessGuard remains in force.
+  // its router before the global JSON parser.
   app.use('/call-monitoring/api', createCallMonitoringRouter(callMonitoring));
   app.use('/call-monitoring', express.static(callMonitoringConfig.webDir, { index: 'index.html', fallthrough: true }));
   app.use(formsRouter);
@@ -70,6 +83,7 @@ async function main() {
   startHumanPauseCleanup();
   const server = app.listen(port, host, () => {
     console.log(`[dev_bot] http://${host}:${port} | Zalo live=${liveZalo} | token=${tokenMode} | DB=${Boolean(databaseState.dbPool)}`);
+    startTokenRefreshJob();
     void callMonitoring.start().catch(error => {
       console.error('[Call Monitoring] Startup failed:', error?.message || error);
     });
@@ -83,6 +97,7 @@ async function main() {
     server.close(() => {
       void (async () => {
         await callMonitoring.stop();
+        stopTokenRefreshJob();
         if (databaseState.dbPool) await databaseState.dbPool.end();
         clearTimeout(forceExit);
         process.exit(0);

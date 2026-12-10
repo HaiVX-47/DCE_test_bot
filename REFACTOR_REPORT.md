@@ -17,7 +17,7 @@ This report documents the reliability changes in Test Bot. Express Basic remains
 | Failed outbound history | Bot reply could be recorded before delivery succeeded. | Only record bot text in customer history/CRM after a successful sender result. |
 | INQUIRY response ownership | Rule Base could select a quote subtype, run Pricing again, and overwrite Gemini's direct answer. | Treat INQUIRY as one intent; provide draft, validation and up to five quote records to Gemini, then preserve its reply without invoking Pricing. |
 | Extraction and clarification | Hypothetical language and side questions were under-constrained. | Clarify confirmed-vs-hypothetical data and provide the existing business knowledge to clarification. |
-| Runtime configuration | Compose did not pass the admin passcode or public Test Sandbox switch. | Pass `ADMIN_PASSCODE` and `ZALO_TEST_OPEN` (default false); require explicit `APP_URL`. |
+| Runtime configuration | Compose did not pass the public Test Sandbox switch. | Pass `ZALO_TEST_OPEN` (default false); require explicit `APP_URL`. |
 
 ## Legacy review
 
@@ -31,4 +31,4 @@ The regression suite uses mocks for Gemini and Zalo. It does not call live servi
 
 ## Deployment status
 
-No Git push or VPS deployment was performed. Before deploying, configure `APP_URL`, `ADMIN_PASSCODE`, Zalo credentials, and set `ZALO_TEST_OPEN=true` only when public sandbox sessions are intended. Keep global Live Send disabled for controlled testing; `#test` sends real outbound messages only through an active, session-scoped Test Sandbox and remains subordinate to Human Handover.
+No Git push or VPS deployment was performed. Before deploying, configure `APP_URL`, Zalo credentials, and set `ZALO_TEST_OPEN=true` only when public sandbox sessions are intended. Keep global Live Send disabled for controlled testing; `#test` sends real outbound messages only through an active, session-scoped Test Sandbox and remains subordinate to Human Handover.

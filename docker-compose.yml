@@ -31,17 +31,12 @@ services:
       NODE_ENV: ${NODE_ENV:-production}
       PORT: 2700
       APP_URL: ${APP_URL:?APP_URL must be configured}
-      ADMIN_PASSCODE: ${ADMIN_PASSCODE:-}
       ZALO_TEST_OPEN: ${ZALO_TEST_OPEN:-false}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       DATABASE_URL: postgresql://${POSTGRES_USER:-shipbot}:${POSTGRES_PASSWORD:-shipbot_secret}@postgres:2732/${POSTGRES_DB:-shipbot_db}
       ZALO_APP_ID: ${ZALO_APP_ID:-}
       ZALO_APP_SECRET: ${ZALO_APP_SECRET:-}
-      PORTAL_TOKEN_ENDPOINT: ${PORTAL_TOKEN_ENDPOINT:-}
-      PORTAL_TOKEN_CLIENT_KEY: ${PORTAL_TOKEN_CLIENT_KEY:-}
-      PORTAL_TOKEN_OA_ID: ${PORTAL_TOKEN_OA_ID:-}
-      PORTAL_TOKEN_API_CONFIRMED: ${PORTAL_TOKEN_API_CONFIRMED:-false}
-      PORTAL_TOKEN_TIMEOUT_MS: ${PORTAL_TOKEN_TIMEOUT_MS:-5000}
+      ZALO_TOKEN_CACHE_FILE: /app/token-data/.zalo_token.json
       ZALO_WEBHOOK_RELAY_SECRET: ${ZALO_WEBHOOK_RELAY_SECRET:-}
       ZALO_WEBHOOK_RELAY_ONLY: ${ZALO_WEBHOOK_RELAY_ONLY:-true}
       CALL_MONITORING_AMI_HOST: ${CALL_MONITORING_AMI_HOST:-call-monitoring-ami-tunnel}
@@ -67,6 +62,7 @@ services:
           create_host_path: false
       - ./call-monitoring-service/data:/app/data
       - ./call-monitoring-service/logs:/app/logs
+      - test_bot_token_data:/app/token-data
     networks:
       default: {}
       dce-webhook-relay:
@@ -116,6 +112,7 @@ services:
 
 volumes:
   pg_data:
+  test_bot_token_data:
 
 networks:
   default: {}

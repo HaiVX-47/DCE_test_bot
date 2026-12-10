@@ -21,22 +21,22 @@ Test Bot tiếp tục đọc `.env` tại thư mục gốc. Bộ đọc Call Mon
 
 ## Quyền truy cập dashboard
 
-`/call-monitoring/api/*` tiếp tục đi qua `accessGuard` của Test Bot. Dashboard cùng origin gửi `x-admin-passcode` từ `localStorage` key `dce_admin_passcode_v1`; nếu API trả 401, trang yêu cầu nhập lại. Endpoint cập nhật token vẫn giữ kiểm tra mật khẩu quản trị riêng, OA ID, Origin, giới hạn body, throttling và không ghi token vào log. Router được mount trước `express.json()` vì `tokenAdmin.update(req)` tự đọc request stream.
+`/call-monitoring/api/*` không còn dùng mật khẩu trong ứng dụng. Endpoint cập nhật token giữ kiểm tra cùng Origin, OA ID, Client Key SMS Service, định dạng, xác nhận ghi đè production, giới hạn body và không ghi token vào log. Router được mount trước `express.json()` vì `tokenAdmin.update(req)` tự đọc request stream. Chỉ triển khai khi dashboard/API được giới hạn ở mạng nội bộ, VPN, SSH tunnel hoặc reverse proxy riêng tư.
 
 ## Quyền sở hữu Zalo token
 
 Test Bot không còn cơ chế cục bộ:
 
 - Không gọi OAuth login/callback để nhận token.
-- Không refresh Access Token, không chạy scheduler 30 phút/18 giờ.
-- Không đọc token từ `.env`, RAM, file `.zalo_token.json` hoặc PostgreSQL.
-- Không ghi token vào cache hoặc bảng `zalo_auth`.
+- Call Monitoring vẫn gửi ZBS qua SMS Service, không dùng token cache của Test Bot.
+- Test Bot lưu cặp token đã xác nhận trong RAM, recovery cache và PostgreSQL `zalo_auth.default`.
+- Test Bot đồng bộ các thay đổi token sang Portal qua API `add_token` của SMS Service.
 - `/api/zalo/oauth/login`, `/api/zalo/oauth/callback`, `/api/zalo/update-token` và `/api/zalo/refresh-now` trả HTTP 410 `TOKEN_MANAGEMENT_MOVED`.
 - `ZaloStatusModal` không còn form OAuth/token cục bộ; liên kết sang quản trị token Call Monitoring.
 
-SMS Service / Portal được xác định là chủ sở hữu Access Token và Refresh Token; Call Monitoring vẫn gửi ZBS qua SMS Service và form cập nhật cặp token vẫn gọi endpoint `add_token` hiện có. Nhưng tìm kiếm source và tài liệu hiện có chỉ xác nhận API ghi token, không thấy API đọc Access Token.
+Test Bot đọc Access Token từ RAM sau khi khởi động; cache và PostgreSQL chỉ phục hồi cặp token đã lưu. Không gọi API đọc token của Portal. Một update dùng cùng hàm đồng bộ để ghi recovery cache, PostgreSQL và Portal, đồng thời hiển thị riêng trạng thái từng nơi. Nếu bước lưu nào chưa xác nhận, trạng thái giữ `PENDING_SYNC` hoặc `UNKNOWN` và scheduler không được chạy.
 
-Vì vậy adapter `src/modules/zalo/portal-token-provider.ts` bị vô hiệu hóa mặc định. Nó không tạo request khi `PORTAL_TOKEN_API_CONFIRMED` không phải `true`. Nếu API đọc token được Portal triển khai và hợp đồng được xác nhận, chỉ khi cấu hình rõ endpoint HTTPS trên `portal.dichung.vn`, client key, OA ID và cờ xác nhận thì adapter mới gọi. Không dùng `add_token` làm API đọc, không giả định token từ PostgreSQL hoặc `.env` làm dự phòng. Hiện tại gửi tin Zalo OA thường sẽ dừng với `PORTAL_TOKEN_PROVIDER_UNAVAILABLE`; webhook nhận, UI, mô phỏng và Call Monitoring vẫn hoạt động. Zalo Status tách trạng thái gateway SMS, provider Portal và kết quả kiểm tra token.
+Refresh ownership chưa được xác nhận: `refreshOwnershipConfirmed` mặc định `false`, vì patch tùy chọn trong repo cho thấy SMS Service từng có scheduler/provider refresh. Không thể kiểm tra mã Portal/SMS Service production hoặc các deployment Shipbot khác từ workspace này. Vì vậy scheduler Test Bot đang khóa. Cơ chế retry sau lỗi gửi cũng chưa bật vì chưa xác minh được mã Zalo lỗi `-216` trong tài liệu chính thức hiện truy cập được. Endpoint cũ `/api/zalo/refresh-now` tiếp tục HTTP 410; thay đổi mở lại endpoint quản trị đã bị auto-review chặn do giới hạn mạng chưa xác minh.
 
 ## Bảo toàn nghiệp vụ
 
@@ -46,7 +46,7 @@ Webhook Relay, #test, Express Basic, Form, Pricing, CRM và các luồng chat kh
 
 ## Kiểm chứng và hạn chế
 
-- Smoke check cần xác nhận `GET /`, `GET /call-monitoring/`, `GET /call-monitoring/api/status` không bị treo; API quản trị vẫn cần passcode.
+- Smoke check cần xác nhận `GET /`, `GET /call-monitoring/`, `GET /call-monitoring/api/status` không bị treo; API quản trị chỉ được kiểm tra qua mạng riêng/VPN/SSH tunnel; không xác nhận bằng mật khẩu ứng dụng.
 - Unit tests mock HTTP/Portal và không gửi tin Zalo/ZBS, không refresh token, không tạo Lead production.
 - Khi thiếu API đọc token, live OA text send chưa thể hoạt động theo kiến trúc mới. Cần SMS Service/Portal cung cấp API read-only đã xác minh; không có mã nguồn production SMS Service trong workspace nên chưa thể triển khai phía Portal.
 - Deployment cũ có thể đang chạy container Call Monitoring riêng hoặc AMI tunnel helper. Trước khi đổi VPS cần dừng đúng container HTTP Call Monitoring cũ để tránh chạy hai AMI Client; giữ tunnel helper nếu app nhúng vẫn cần dùng tunnel. Không thực hiện deploy/restart VPS trong thay đổi này.

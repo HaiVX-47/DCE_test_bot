@@ -29,7 +29,7 @@ Express Form ──────────────────────�
 
 - Global live sending defaults to off. The existing admin control can change this at runtime.
 - `#test` grants a 30-minute scoped outbound exception only to IDs listed in `ZALO_TEST_ALLOWED_USER_IDS`. `#endtest` revokes it. Neither command bypasses Human Handover or conversation pause.
-- `ADMIN_PASSCODE` is passed into the app container by Compose. Set a strong secret for a public deployment.
+- Admin UI/API has no application password; deployment must keep administrative routes private at the network or reverse-proxy layer.
 - Token refresh remains independent of the live-send switch. Automated sends are rechecked at the transport layer, including after token refresh.
 
 ## Legacy modules and operational subsystems

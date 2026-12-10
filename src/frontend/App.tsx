@@ -18,9 +18,7 @@ import { SuccessOrderModal } from './components/SuccessOrderModal';
 import { ZaloStatusModal } from './components/ZaloStatusModal';
 import { CrmModal } from './components/CrmModal';
 import { TestSessionsModal } from './components/TestSessionsModal';
-import { AdminAuthModal } from './components/AdminAuthModal';
 import { DispatchMonitorModal } from './components/DispatchMonitorModal';
-import { installAdminFetchInterceptor } from './utils/auth';
 import { expressBasicQuoteChatMessageId, shouldSyncExpressBasicQuoteToChat } from './utils/express-basic-quote-sync';
 import { resolveAddressForDraft } from '../chatbot/validation/field-check';
 import { AITrace, ChatMessage, ShippingInfo, OrderRecord, RoutingConfig } from '../shared/types';
@@ -89,8 +87,6 @@ export default function App() {
   const [isCrmOpen, setIsCrmOpen] = useState<boolean>(false);
   const [isTestSessionsOpen, setIsTestSessionsOpen] = useState<boolean>(false);
   const [isDispatchOpen, setIsDispatchOpen] = useState<boolean>(false);
-  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
-  const [isAuthRequired, setIsAuthRequired] = useState<boolean>(false);
   const [routingConfig, setRoutingConfig] = useState<RoutingConfig>({
     opsPhone: DCE_OPS_PHONE,
     supplierName: DEFAULT_SUPPLIER_NAME,
@@ -109,7 +105,7 @@ export default function App() {
 
   const [messages, setMessages] = useState<ChatMessage[]>([]);
 
-  const loadProtectedBootstrapData = () => {
+  const loadBootstrapData = () => {
     fetch('/api/zalo/status')
       .then((res) => (res.ok ? res.json() : null))
       .then((data) => {
@@ -142,12 +138,13 @@ export default function App() {
       .catch(() => {});
   };
 
-  // Check server health, Admin auth & Zalo status
+  // Load health and bootstrap data without an application password.
   useEffect(() => {
-    installAdminFetchInterceptor(() => {
-      setIsAuthRequired(true);
-      setIsAuthOpen(true);
-    });
+    try {
+      localStorage.removeItem('dce_admin_passcode_v1');
+    } catch {
+      // Stale browser credentials are optional cleanup only.
+    }
 
     fetch('/api/health')
       .then((res) => res.json())
@@ -158,19 +155,7 @@ export default function App() {
         console.warn('Could not contact /api/health:', err);
       });
 
-    fetch('/api/auth/status')
-      .then((res) => res.json())
-      .then((data) => {
-        setIsAuthRequired(Boolean(data.authRequired));
-        if (data.authRequired && !data.authorized) {
-          setIsAuthOpen(true);
-        } else {
-          loadProtectedBootstrapData();
-        }
-      })
-      .catch(() => {
-        loadProtectedBootstrapData();
-      });
+    loadBootstrapData();
   }, []);
 
 
@@ -400,8 +385,6 @@ export default function App() {
         onOpenCrm={() => setIsCrmOpen(true)}
         onOpenTestSessions={() => setIsTestSessionsOpen(true)}
         onOpenDispatch={() => setIsDispatchOpen(true)}
-        isAuthRequired={isAuthRequired}
-        onOpenAdminLogin={() => setIsAuthOpen(true)}
       />
 
       {/* Main App Workspace */}
@@ -500,15 +483,6 @@ export default function App() {
       <DispatchMonitorModal
         isOpen={isDispatchOpen}
         onClose={() => setIsDispatchOpen(false)}
-      />
-
-      <AdminAuthModal
-        isOpen={isAuthOpen}
-        onClose={() => setIsAuthOpen(false)}
-        onVerified={() => {
-          setIsAuthOpen(false);
-          loadProtectedBootstrapData();
-        }}
       />
 
     </div>

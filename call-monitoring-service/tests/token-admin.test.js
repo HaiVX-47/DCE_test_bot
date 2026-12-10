@@ -8,7 +8,6 @@ import { makeConfig } from '../src/config.js';
 const config = makeConfig({
   ZBS_TOKEN_MODE: 'sms_service',
   TOKEN_ADMIN_ENABLED: 'true',
-  TOKEN_ADMIN_PASSWORD: 'demo-password-20-characters',
   SMS_SERVICE_ADMIN_CLIENT_KEY: 'demo-admin-api-key',
   SMS_SERVICE_CLIENT_KEY: 'demo-send-key',
   SMS_SERVICE_ZALO_OA: '2840467027793020679',
@@ -22,9 +21,9 @@ function req(body, { origin } = {}) {
   return stream;
 }
 const input = { oa_id: '2840467027793020679', oa_name: 'Dichung', ...tokens,
-  adminPassword: config.tokenAdminPassword, confirmReplace: true };
+  confirmReplace: true };
 
-test('manual OA token replacement requires password + confirmation; forwards to production API without returning tokens', async () => {
+test('manual OA token replacement needs no application password, retains confirmation, and forwards without returning tokens', async () => {
   let count = 0;
   const admin = createTokenAdmin({ config, fetchImpl: async(url, options) => {
     count++;
@@ -36,19 +35,36 @@ test('manual OA token replacement requires password + confirmation; forwards to 
     return { ok: true, status: 200, json: async () => ({}) };
   } });
   assert.equal(admin.publicStatus().configured, true);
-  await assert.rejects(admin.update(req({ ...input, adminPassword: 'wrong' })), /Mật khẩu/);
   await assert.rejects(admin.update(req({ ...input, confirmReplace: false })), /xác nhận/);
   await assert.rejects(admin.update(req({ ...input, oa_id: '4173857301537317665' })), /OA ID/);
   assert.equal(count, 0);
   const result = await admin.update(req(input, { origin: 'http://127.0.0.1:3001' }));
   assert.equal(result.ok, true);
   assert.equal(count, 1);
-  assert.doesNotMatch(JSON.stringify({ result, status: admin.publicStatus() }), /demo-access-token|demo-refresh-token|demo-admin-api-key|demo-password/);
+  assert.doesNotMatch(JSON.stringify({ result, status: admin.publicStatus() }), /demo-access-token|demo-refresh-token|demo-admin-api-key/);
 });
 
 test('manual OA token replacement rejects cross-site browser origin', async () => {
   const admin = createTokenAdmin({ config, fetchImpl: async () => { throw Error('network must not be called'); } });
   await assert.rejects(admin.update(req(input, { origin: 'https://attacker.example' })), /origin/);
+});
+
+test('merged deployment routes manual token updates through the shared Test Bot sync callback', async () => {
+  let sharedCalls = 0;
+  const admin = createTokenAdmin({
+    config,
+    fetchImpl: async () => { throw new Error('merged mode must not write Portal directly'); },
+    onUpdateTokens: async pair => {
+      sharedCalls++;
+      const { confirmReplace: _confirmReplace, ...expectedPair } = input;
+      assert.deepEqual(pair, expectedPair);
+      return { ok: true, state: 'SYNCED', localSaved: true, databaseSaved: true, portalSaved: true };
+    },
+  });
+  const result = await admin.update(req(input));
+  assert.equal(result.ok, true);
+  assert.equal(result.state, 'SYNCED');
+  assert.equal(sharedCalls, 1);
 });
 
 test('SMS Service 4h check is safe and never sends a template or reads/refreshes tokens', async () => {

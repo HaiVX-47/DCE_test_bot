@@ -6,7 +6,6 @@ import express from 'express';
 import test from 'node:test';
 import { clearExpressBasicSessionsForTests, getOrCreateSession, getOrCreateZaloSession } from '../src/chatbot/express-basic/session';
 import { router as customerRouter } from '../src/modules/customer/routes';
-import { accessGuard } from '../src/shared/access-guard';
 
 test('CRM Express context reads only exact existing Zalo owner/session and never creates a session', async () => {
   clearExpressBasicSessionsForTests();
@@ -43,13 +42,13 @@ test('CRM Express context reads only exact existing Zalo owner/session and never
   }
 });
 
-test('Zalo context frontend stays isolated from legacy Waybill and CRM guard runs before routes', async () => {
+test('Zalo context frontend stays isolated from legacy Waybill and Express controller maintains isolated polling', async () => {
   const serverSource = await readFile(new URL('../server.ts', import.meta.url), 'utf8');
   const appSource = await readFile(new URL('../src/frontend/App.tsx', import.meta.url), 'utf8');
   const chatPanel = await readFile(new URL('../src/frontend/components/ZaloLiveChatPanel.tsx', import.meta.url), 'utf8');
   const crmModal = await readFile(new URL('../src/frontend/components/CrmModal.tsx', import.meta.url), 'utf8');
   const contextPanel = await readFile(new URL('../src/frontend/components/express-basic/ZaloExpressContextPanel.tsx', import.meta.url), 'utf8');
-  assert.ok(serverSource.indexOf('app.use(accessGuard)') < serverSource.indexOf('for (const router of [systemRouter'));
+  assert.doesNotMatch(serverSource, /accessGuard/u);
   assert.match(appSource, /<ZaloExpressContextPanel/u);
   assert.match(appSource, /<PanelErrorBoundary/u);
   assert.doesNotMatch(appSource, /<WaybillCard/u);
@@ -57,24 +56,4 @@ test('Zalo context frontend stays isolated from legacy Waybill and CRM guard run
   assert.match(crmModal, /shipping_info\.expressBasic !== true/u);
   assert.match(contextPanel, /setTimeout\(\(\) => \{ void poll\(\); \}, 3_000\)/u);
   assert.doesNotMatch(contextPanel, /onQuoteAvailable|handleSimulateQuote/u);
-});
-
-test('CRM Express context endpoint remains protected by the production access guard', async () => {
-  const previousNodeEnv = process.env.NODE_ENV;
-  process.env.NODE_ENV = 'production';
-  const app = express();
-  app.use(accessGuard);
-  app.use(customerRouter);
-  const server = createServer(app);
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  try {
-    const response = await fetch(`http://127.0.0.1:${address.port}/api/crm/customers/protected-customer/express-context?sessionId=protected-session`);
-    assert.ok([401, 503].includes(response.status));
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
-    else process.env.NODE_ENV = previousNodeEnv;
-  }
 });

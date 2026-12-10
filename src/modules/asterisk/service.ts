@@ -20,7 +20,7 @@ export async function sendZaloZnsGreeting(intl84Phone: string, callId: string): 
   if (!liveZalo) return { success: false, error: "Zalo live disabled" };
   let token: string;
   try { token = await getPortalAccessToken(); }
-  catch (error: any) { return { success: false, error: error?.message || 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE' }; }
+  catch (error: any) { return { success: false, error: error?.message || 'ZALO_ACCESS_TOKEN_UNAVAILABLE' }; }
   if (!asteriskState.zaloZnsTemplateId) {
     return { success: false, error: 'Chưa cấu hình ZALO_ZNS_TEMPLATE_ID' };
   }

@@ -4,12 +4,12 @@
 
 Giữ nguyên Asterisk AMI, tạo Express Lead, chống Lead trùng 24h, chỉ gửi ZBS khi cuộc gọi **MISSED**. Đã chuyển việc gửi ZBS sang `POST https://portal.dichung.vn/api/sms/v1/messages`, dùng template **209639**. SMS Service đọc token trong MongoDB production, gọi Zalo và lưu SMS History. Call Monitoring không đọc, không lưu, không refresh token Zalo, không kết nối PostgreSQL/DBeaver ở chế độ `sms_service`.
 
-Giao diện có form cập nhật OA ID, Access Token và Refresh Token thông qua `POST https://portal.dichung.vn/api/sms/v1/zalo/add_token`. Form có mật khẩu riêng và xác nhận ghi đè; backend không lưu giá trị token. Phản hồi 200 `{}` từ `add_token` chỉ chứng minh thao tác lưu được chấp nhận, **không xác minh token hợp lệ với Zalo**.
+Giao diện có form cập nhật OA ID, Access Token và Refresh Token thông qua `POST https://portal.dichung.vn/api/sms/v1/zalo/add_token`. Form có xác nhận ghi đè; backend không lưu giá trị token. Phản hồi 200 `{}` từ `add_token` chỉ chứng minh thao tác lưu được chấp nhận, **không xác minh token hợp lệ với Zalo**.
 
 ## Hai file cấu hình duy nhất
 
 1. `.env` — **thông số vận hành**, không chứa mật khẩu: `PBX_RESTART_ON_UP=false` (mặc định an toàn), `PBX_ALLOW_ACTIVE_CHANNELS=false`, PBX SSH host/port, HTTP port, bật/tắt AutoLead và ZBS, URL SMS Service, chu kỳ kiểm tra kết nối 4 giờ và `TOKEN_ADMIN_ENABLED`.
-2. `runtime/service.env` — **bí mật + cấu hình tin ZBS**: `AMI_SECRET`, `PORTAL_COOKIE_TOKEN`, `SMS_SERVICE_CLIENT_KEY`, `SMS_SERVICE_ADMIN_CLIENT_KEY`, `TOKEN_ADMIN_PASSWORD`, `SMS_SERVICE_ZALO_OA`, `ZBS_TEMPLATE_ID=209639`, `ZBS_TEMPLATE_DATA_JSON`.
+2. `runtime/service.env` — **bí mật + cấu hình tin ZBS**: `AMI_SECRET`, `PORTAL_COOKIE_TOKEN`, `SMS_SERVICE_CLIENT_KEY`, `SMS_SERVICE_ADMIN_CLIENT_KEY`, `SMS_SERVICE_ZALO_OA`, `ZBS_TEMPLATE_ID=209639`, `ZBS_TEMPLATE_DATA_JSON`.
 
 Tham khảo `.env.example` và `runtime/service.env.example`. Khóa SSH nằm riêng tại `secrets/ssh/id_asterisk` (không phải file env). Hai file env thực tế và khóa SSH đều được gitignore. Mẫu trong ZIP có **placeholder**, không chứa khóa production hay token thật. KHÔNG push file thật lên Git.
 
@@ -37,9 +37,9 @@ Dashboard được bind `127.0.0.1:3001` trên VPS. Để truy cập từ máy c
 
 ## Quản trị token qua giao diện
 
-`TOKEN_ADMIN_ENABLED=true` trong `.env`; đặt `TOKEN_ADMIN_PASSWORD` dài ít nhất 16 ký tự và `SMS_SERVICE_ADMIN_CLIENT_KEY` trong `runtime/service.env`. Mở dashboard → **Quản trị Zalo OA** → điền OA ID đã cấu hình, Access Token mới, Refresh Token mới và mật khẩu → đánh dấu xác nhận → **Cập nhật**. Mật khẩu UI không phải Zalo token và không được trả về frontend qua `/api/status`.
+`TOKEN_ADMIN_ENABLED=true` trong `.env` và cấu hình `SMS_SERVICE_ADMIN_CLIENT_KEY` trong `runtime/service.env`. Mở dashboard → **Quản trị Zalo OA** → điền OA ID đã cấu hình, Access Token mới, Refresh Token mới → đánh dấu xác nhận → **Cập nhật**. Giới hạn dashboard ở mạng nội bộ/VPN/SSH tunnel; không công khai endpoint cập nhật token.
 
-API nội bộ: `POST /api/admin/zalo/token`. Chỉ sử dụng trong mạng nội bộ/loopback, kiểm tra Origin, mật khẩu, xác nhận, đúng OA, giới hạn body và thử sai, sau đó chuyển tiếp tới SMS Service qua HTTPS. Không ghi token vào file; sau mỗi lần gửi form, client xóa các ô bí mật.
+API nội bộ: `POST /api/admin/zalo/token`. Chỉ sử dụng trong mạng nội bộ/loopback; kiểm tra Origin, xác nhận, đúng OA và giới hạn body, sau đó chuyển tiếp tới SMS Service qua HTTPS. Không ghi token vào file; sau mỗi lần gửi form, client xóa các ô bí mật.
 
 ## Quan trọng: refresh mỗi 4 giờ KHÔNG được triển khai bên trong Call Monitoring
 

@@ -31,38 +31,13 @@ test('dispatch engine starts in collection state; rejects wrong partner', async 
   await assert.rejects(() => dispatchStep(first.session,'CSDT','500k'));
 });
 test('price engine uses source calculator', () => { assert.equal(parseVietnameseMoney('450k'),450000); const result=calculateDCExpressPriceFromShippingInfo({}); assert.equal(result.hasStandardPrice,false); });
-test('safe defaults do not send Zalo without an explicitly confirmed Portal token provider', async () => { validateConfiguration(); assert.equal(await sendZaloOAReply('test','hello'),false); });
-
-
-test('production configuration warns when ADMIN_PASSCODE is absent without logging a secret', () => {
-  const previousNodeEnv = process.env.NODE_ENV;
-  const previousPasscode = process.env.ADMIN_PASSCODE;
-  const previousLegacyKey = process.env.ADMIN_API_KEY;
-  const warnings: unknown[][] = [];
-  const originalWarn = console.warn;
-  process.env.NODE_ENV = 'production';
-  delete process.env.ADMIN_PASSCODE;
-  delete process.env.ADMIN_API_KEY;
-  console.warn = (...args: unknown[]) => { warnings.push(args); };
-  try {
-    validateConfiguration();
-    assert.deepEqual(warnings, [['[Config] ADMIN_PASSCODE is missing. Admin APIs are locked.']]);
-  } finally {
-    console.warn = originalWarn;
-    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
-    else process.env.NODE_ENV = previousNodeEnv;
-    if (previousPasscode === undefined) delete process.env.ADMIN_PASSCODE;
-    else process.env.ADMIN_PASSCODE = previousPasscode;
-    if (previousLegacyKey === undefined) delete process.env.ADMIN_API_KEY;
-    else process.env.ADMIN_API_KEY = previousLegacyKey;
-  }
-});
+test('safe defaults do not send Zalo when no local token pair has been loaded', async () => { validateConfiguration(); assert.equal(await sendZaloOAReply('test','hello'),false); });
 
 
 test('environment template includes the explicit test-user allowlist and safe live defaults', () => {
   const content = readFileSync(new URL('../.env.example', import.meta.url), 'utf8');
   const keys = [...content.matchAll(/^([A-Z_]+)=/gm)].map(match => match[1]);
-  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ADMIN_PASSCODE', 'ZALO_TEST_OPEN', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_WEBHOOK_RELAY_ONLY', 'ZALO_WEBHOOK_RELAY_SECRET', 'PORTAL_TOKEN_ENDPOINT', 'PORTAL_TOKEN_CLIENT_KEY', 'PORTAL_TOKEN_OA_ID', 'PORTAL_TOKEN_API_CONFIRMED', 'PORTAL_TOKEN_TIMEOUT_MS']);
+  assert.deepEqual(keys, ['PORT', 'HOST', 'NODE_ENV', 'APP_URL', 'ZALO_TEST_OPEN', 'GEMINI_API_KEY', 'POSTGRES_USER', 'POSTGRES_PASSWORD', 'POSTGRES_DB', 'POSTGRES_PORT', 'DATABASE_URL', 'ZALO_APP_ID', 'ZALO_APP_SECRET', 'ZALO_WEBHOOK_RELAY_ONLY', 'ZALO_WEBHOOK_RELAY_SECRET']);
   assert.equal(databaseEnabled, Boolean(process.env.DATABASE_URL?.trim()));
   assert.equal(runtime.zalo.live, false);
 });

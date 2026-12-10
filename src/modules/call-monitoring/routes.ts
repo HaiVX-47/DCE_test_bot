@@ -7,7 +7,7 @@ interface EmbeddedCallMonitoring {
   setZbsEnabled(enabled: boolean): { enabled: boolean };
   tokenAdmin: {
     publicStatus(): Record<string, unknown>;
-    update(req: Request): Promise<unknown>;
+    update(req: Request): Promise<Record<string, unknown> & { ok?: boolean }>;
   };
 }
 
@@ -40,10 +40,12 @@ export function createCallMonitoringRouter(service: EmbeddedCallMonitoring) {
   router.get('/admin/zalo/status', (_req, res) => res.json(service.tokenAdmin.publicStatus()));
   router.post('/admin/zalo/token', async (req: Request, res: Response) => {
     try {
-      res.json(await service.tokenAdmin.update(req));
+      const result = await service.tokenAdmin.update(req);
+      return res.status(result.ok === true ? 200 : 502).json(result);
     } catch (error: any) {
-      res.status(error?.statusCode || 500).json({
+      return res.status(error?.statusCode || 500).json({
         error: error?.statusCode ? error.message : 'Lỗi nội bộ khi cập nhật token',
+        code: error?.code || 'TOKEN_UPDATE_FAILED',
       });
     }
   });

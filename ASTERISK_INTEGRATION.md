@@ -52,7 +52,7 @@ asterisk -rx "dialplan reload"
 
 ## 3. Kiểm thử nhanh (Test Webhook bằng tay)
 
-Endpoint `POST /api/asterisk/incoming-call` luôn mở cho tổng đài gọi (nếu không đặt `ASTERISK_WEBHOOK_SECRET`); trong khi `GET /api/asterisk/calls` là endpoint quản trị (yêu cầu passcode nếu VPS có đặt `ADMIN_PASSCODE`):
+Endpoint `POST /api/asterisk/incoming-call` luôn mở cho tổng đài gọi (nếu không đặt `ASTERISK_WEBHOOK_SECRET`); trong khi `GET /api/asterisk/calls` là endpoint quản trị:
 
 ```bash
 curl -X POST https://ai.dichung.vn/api/asterisk/incoming-call \

@@ -16,7 +16,7 @@ export async function sendZaloOAReplyWithMeta(
   let token = '';
   try { token = await getPortalAccessToken(); }
   catch (error: any) {
-    logZaloEvent('error', error?.message === 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE' ? 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE' : `Portal token provider error: ${error?.message || 'unknown'}`);
+    logZaloEvent('error', `Zalo token unavailable: ${error?.message || 'unknown'}`);
     return { success: false };
   }
 
@@ -28,22 +28,6 @@ export async function sendZaloOAReplyWithMeta(
     let res = await callZaloApi(token);
     let data = await res.json();
     if (!context) console.log('[Zalo OA] Send response:', data);
-
-    // Only retry a definite invalid/expired-token response, and only when the
-    // Portal now returns a different token. Never refresh locally or retry an
-    // uncertain transport result.
-    if (data?.error === -216) {
-      try {
-        const latestToken = await getPortalAccessToken();
-        if (latestToken !== token) {
-          token = latestToken;
-          res = await callZaloApi(token);
-          data = await res.json();
-        }
-      } catch (error: any) {
-        logZaloEvent('error', `Portal token provider error after rejection: ${error?.message || 'unknown'}`);
-      }
-    }
 
     if (data?.error === 0) {
       markBotSentMessage(userId, replyText);

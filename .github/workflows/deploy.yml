@@ -109,13 +109,6 @@ jobs:
               exit 1
             fi
             $COMPOSE exec -T app node -e '
-            if (!process.env.ADMIN_PASSCODE?.trim()) {
-              console.error("ADMIN_PASSCODE: MISSING");
-              process.exit(1);
-            }
-            console.log("ADMIN_PASSCODE: CONFIGURED");
-            '
-            $COMPOSE exec -T app node -e '
             if (
               process.env.ZALO_WEBHOOK_RELAY_ONLY === "true" &&
               !process.env.ZALO_WEBHOOK_RELAY_SECRET?.trim()

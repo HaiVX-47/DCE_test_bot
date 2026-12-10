@@ -19,7 +19,8 @@ import { SmsServiceMonitor } from './sms-service-monitor.js';
 import { createZbsRuntimeState } from './state/zbs-runtime-state.js';
 import { validateZbsLiveConfig } from './config-core.js';
 
-export function createCallMonitoringService({ config }) {
+/** @param {{ config: any, onUpdateTokens?: ((pair: any) => Promise<any>) | null }} options */
+export function createCallMonitoringService({ config, onUpdateTokens = null } = {}) {
   const events = [];
   let started = false;
   let stopped = false;
@@ -66,7 +67,7 @@ export function createCallMonitoringService({ config }) {
     try { zbsRuntimeState.setEnabled(false); } catch { /* keep sender OFF if persistence is unavailable */ }
     emit('error', 'Không thể khôi phục LIVE ZBS: cấu hình gửi thật chưa hợp lệ; đã chuyển sang DRY RUN.');
   }
-  const tokenAdmin = createTokenAdmin({ config });
+  const tokenAdmin = createTokenAdmin({ config, onUpdateTokens });
   const smsMonitor = new SmsServiceMonitor({ config });
   const orchestrator = new CallOrchestrator({ leads, zbs, emit });
   const missed = new MissedCallMonitor({

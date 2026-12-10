@@ -66,17 +66,16 @@
 
       <section class="view-page" data-view-page="tokens" hidden>
         <section class="panel token-panel" id="tokenPanel">
-          <div class="panel-heading"><div><p class="eyebrow">PRODUCTION SETTINGS</p><h2>Quản trị Zalo OA</h2><p>Gửi yêu cầu cập nhật token tới SMS Service.</p></div><span class="panel-icon key-icon">⌑</span></div>
-          <div class="notice"><strong>Lưu ý production</strong><p>Call Monitoring không lưu token. Token chỉ nằm trong MongoDB của SMS Service; biểu mẫu gọi API cập nhật <code>/api/sms/v1/zalo/add_token</code> sau khi bạn bấm nút.</p></div>
+          <div class="panel-heading"><div><p class="eyebrow">PRODUCTION SETTINGS</p><h2>Quản trị Zalo OA</h2><p>Cập nhật token một lần cho Test Bot và Portal.</p></div><span class="panel-icon key-icon">⌑</span></div>
+          <div class="notice"><strong>Lưu ý production</strong><p>Cặp Access Token và Refresh Token được lưu vào Test Bot theo cơ chế local cache/PostgreSQL, đồng thời gửi tới Portal qua SMS Service tại <code>/api/sms/v1/zalo/add_token</code>.</p></div>
           <p class="warning"><strong>Cảnh báo:</strong> Ghi đè token production có thể làm gián đoạn gửi tin. Chỉ nhập cặp Access + Refresh Token mới hợp lệ.</p>
-          <dl class="detail-list token-status"><dt>Trạng thái quản trị</dt><dd id="adminStatus">Đang tải…</dd><dt>SMS API · kiểm tra mỗi 4 giờ</dt><dd id="gatewayStatus">Đang tải…</dd><dt>Refresh OAuth thật</dt><dd>Do SMS Service thực hiện. Call Monitoring không đọc token và không tự refresh.</dd><dt>Lần cập nhật qua giao diện</dt><dd id="adminLastUpdate">—</dd></dl>
+          <dl class="detail-list token-status"><dt>Trạng thái quản trị</dt><dd id="adminStatus">Đang tải…</dd><dt>SMS API · kiểm tra mỗi 4 giờ</dt><dd id="gatewayStatus">Đang tải…</dd><dt>Refresh OAuth</dt><dd>Test Bot sở hữu cơ chế refresh; scheduler đang khóa cho tới khi xác nhận SMS Service không còn refresh cùng OA/App.</dd><dt>Lần cập nhật qua giao diện</dt><dd id="adminLastUpdate">—</dd></dl>
           <form id="tokenForm" autocomplete="off">
             <div class="form-grid">
               <label>OA ID <input id="oaId" inputmode="numeric" pattern="[0-9]{15,22}" required autocomplete="off"></label>
               <label>Tên OA <input id="oaName" maxlength="120" autocomplete="off" placeholder="Dịch vụ hàng hóa Đi Chung"></label>
               <label>Access Token mới <textarea id="accessToken" rows="2" required autocomplete="off" spellcheck="false"></textarea></label>
               <label>Refresh Token mới <textarea id="refreshToken" rows="2" required autocomplete="off" spellcheck="false"></textarea></label>
-              <label>Mật khẩu quản trị giao diện <input id="adminPassword" type="password" required autocomplete="new-password"></label>
             </div>
             <label class="confirm"><input id="tokenConfirm" type="checkbox" required> Tôi xác nhận đang thay token trên production và hiểu việc ghi đè có thể làm gián đoạn ZBS.</label>
             <button id="tokenSubmit" class="primary-button" type="submit">Cập nhật Access + Refresh Token</button><p id="tokenFeedback" role="status" aria-live="polite"></p>

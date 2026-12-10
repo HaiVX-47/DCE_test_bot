@@ -83,7 +83,7 @@ export function ZaloLiveChatPanel({
     try {
       const response = await fetch(`/api/crm/customers?search=${encodeURIComponent(search)}`, { cache: 'no-store', signal });
       if (response.status === 401) {
-        if (!signal?.aborted) setAuthNotice('Không có quyền truy cập CRM (HTTP 401). Hãy kiểm tra đăng nhập quản trị hoặc ADMIN_PASSCODE.');
+        if (!signal?.aborted) setAuthNotice('Không có quyền truy cập CRM (HTTP 401).');
         return;
       }
       if (!response.ok) throw new Error(`HTTP ${response.status}`);

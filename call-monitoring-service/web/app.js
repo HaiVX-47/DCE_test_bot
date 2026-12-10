@@ -1,21 +1,7 @@
-function adminFetch(url, options = {}) {
+function apiFetch(url, options = {}) {
   const destination = new URL(url, window.location.origin);
   if (destination.origin !== window.location.origin) throw new Error('Invalid API origin');
-  const headers = new Headers(options.headers || {});
-  const passcode = localStorage.getItem('dce_admin_passcode_v1');
-  if (passcode) headers.set('x-admin-passcode', passcode);
-  return fetch(destination, { ...options, headers, credentials: 'same-origin' });
-}
-async function authorizedFetch(url, options = {}) {
-  let response = await adminFetch(url, options);
-  if (response.status === 401) {
-    const passcode = window.prompt('Nhập mật khẩu quản trị Test Bot để tiếp tục:');
-    if (passcode) {
-      localStorage.setItem('dce_admin_passcode_v1', passcode);
-      response = await adminFetch(url, options);
-    }
-  }
-  return response;
+  return fetch(destination, { ...options, credentials: 'same-origin' });
 }
 const $ = id => document.getElementById(id);
 let tokenUpdating = false;
@@ -53,10 +39,9 @@ async function refresh() {
   const zbsGeneration = zbsStateGeneration;
   try {
     const [sr, er] = await Promise.all([
-      authorizedFetch('/call-monitoring/api/status', { cache: 'no-store' }),
-      authorizedFetch('/call-monitoring/api/events', { cache: 'no-store' }),
+      apiFetch('/call-monitoring/api/status', { cache: 'no-store' }),
+      apiFetch('/call-monitoring/api/events', { cache: 'no-store' }),
     ]);
-    if (sr.status === 401 || er.status === 401) throw new Error('Cần ADMIN_PASSCODE hợp lệ để xem Call Monitoring.');
     if (!sr.ok || !er.ok) throw new Error('Không truy vấn được server local');
     const s = await sr.json();
     const evts = (await er.json()).events || [];
@@ -86,7 +71,7 @@ async function refresh() {
     renderPhones(sp.latestPhones || []);
     const adm = s.tokenAdmin || {};
     $('adminStatus').textContent = !adm.enabled ? 'Đã tắt (TOKEN_ADMIN_ENABLED=false)' :
-      adm.configured ? 'Sẵn sàng, chỉ cập nhật với mật khẩu quản trị' : 'Thiếu cấu hình mật khẩu/khóa SMS Service';
+      adm.configured ? 'Sẵn sàng cập nhật qua SMS Service' : 'Thiếu khóa SMS Service';
     $('tokenSubmit').disabled = tokenUpdating || !adm.configured;
     $('oaId').value ||= adm.oaId || '';
     $('adminLastUpdate').textContent = adm.lastUpdatedAt ? fmt(adm.lastUpdatedAt) : 'Chưa cập nhật qua giao diện';
@@ -132,7 +117,7 @@ $('zbsToggle').addEventListener('click', async () => {
   $('zbsToggle').disabled = true;
   $('zbsToggleFeedback').textContent = 'Đang cập nhật…';
   try {
-    const response = await authorizedFetch('/call-monitoring/api/zbs/enabled', {
+    const response = await apiFetch('/call-monitoring/api/zbs/enabled', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ enabled: nextEnabled }),
@@ -169,28 +154,28 @@ $('tokenForm').addEventListener('submit', async event => {
   const btn = $('tokenSubmit');
   const feedback = $('tokenFeedback');
   btn.disabled = true;
-  feedback.textContent = 'Đang gửi yêu cầu cập nhật đến SMS Service…';
+  feedback.textContent = 'Đang lưu token cho Test Bot và đồng bộ sang Portal…';
   const payload = {
     oa_id: $('oaId').value.trim(),
     oa_name: $('oaName').value.trim(),
     access_token: $('accessToken').value.trim(),
     refresh_token: $('refreshToken').value.trim(),
-    adminPassword: $('adminPassword').value,
     confirmReplace: $('tokenConfirm').checked,
   };
   try {
-    const response = await authorizedFetch('/call-monitoring/api/admin/zalo/token', {
+    const response = await apiFetch('/call-monitoring/api/admin/zalo/token', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload), cache: 'no-store', credentials: 'same-origin',
     });
     const result = await response.json();
-    feedback.textContent = response.ok ? result.message : `Không thành công: ${result.error || `HTTP ${response.status}`}`;
+    feedback.textContent = response.ok && result.ok
+      ? 'Đã lưu token cho Test Bot và đồng bộ sang Portal.'
+      : result.message || result.error || 'Token chưa được đồng bộ hoàn toàn; hãy kiểm tra trạng thái trước khi thao tác lại.';
   } catch {
     feedback.textContent = 'Không xác nhận được kết quả cập nhật. Kiểm tra phía SMS Service trước khi thử lại.';
   } finally {
     $('accessToken').value = '';
     $('refreshToken').value = '';
-    $('adminPassword').value = '';
     $('tokenConfirm').checked = false;
     tokenUpdating = false;
     btn.disabled = false;
@@ -200,27 +185,34 @@ $('tokenForm').addEventListener('submit', async event => {
 const pageDetails = {
   overview: ['Tổng quan', 'Theo dõi Asterisk AMI, lead và trạng thái gửi ZBS.'],
   logs: ['Nhật ký cuộc gọi', 'Theo dõi các sự kiện mới nhất trong phiên hiện tại.'],
-  tokens: ['Quản trị Zalo OA', 'Cập nhật token OA qua SMS Service.'],
+  tokens: ['Quản trị Zalo OA', 'Cập nhật một lần cho Test Bot và Portal.'],
   snapshot: ['DC Hub snapshot', 'Xem dữ liệu snapshot tùy chọn, độc lập với luồng gửi ZBS.'],
 };
+function selectView(target) {
+  if (!pageDetails[target]) target = 'overview';
+  document.querySelectorAll('[data-view-target]').forEach(item => {
+    const selected = item.dataset.viewTarget === target;
+    item.classList.toggle('active', selected);
+    if (selected) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  });
+  document.querySelectorAll('[data-view-page]').forEach(page => {
+    const selected = page.dataset.viewPage === target;
+    page.classList.toggle('active', selected);
+    page.hidden = !selected;
+  });
+  const detail = pageDetails[target];
+  $('pageTitle').textContent = detail[0];
+  $('pageDescription').textContent = detail[1];
+}
+
 document.querySelectorAll('[data-view-target]').forEach(button => {
   button.addEventListener('click', () => {
-    const target = button.dataset.viewTarget;
-    document.querySelectorAll('[data-view-target]').forEach(item => {
-      const selected = item === button;
-      item.classList.toggle('active', selected);
-      if (selected) item.setAttribute('aria-current', 'page');
-      else item.removeAttribute('aria-current');
-    });
-    document.querySelectorAll('[data-view-page]').forEach(page => {
-      const selected = page.dataset.viewPage === target;
-      page.classList.toggle('active', selected);
-      page.hidden = !selected;
-    });
-    const detail = pageDetails[target];
-    if (detail) {
-      $('pageTitle').textContent = detail[0];
-      $('pageDescription').textContent = detail[1];
-    }
+    window.location.hash = button.dataset.viewTarget;
   });
 });
+function selectViewFromHash() {
+  selectView(window.location.hash.slice(1) || 'overview');
+}
+window.addEventListener('hashchange', selectViewFromHash);
+selectViewFromHash();

@@ -1,6 +1,6 @@
 import { sendOrderBill } from './messaging/notifications/customer';
 import { probeZaloOAToken } from './messaging/client';
-import { liveZalo, setZaloLive } from "../../config/env";
+import { allowRefresh, liveZalo, setZaloLive } from "../../config/env";
 import { Request, Response } from 'express';
 import { Router } from 'express';
 import { generateShipmentTextSummary } from '../booking/format';
@@ -10,6 +10,8 @@ import { zaloLogHistory } from './events';
 import { databaseState } from '../../database/connection';
 import { supplierState } from '../supplier/state';
 import { zaloUserSessions } from '../../chatbot/conversation/state';
+import { tokenState } from './state';
+import { sharedTokenStatus } from './shared-token-manager';
 
 export const router = Router();
 
@@ -45,7 +47,7 @@ router.get('/api/zalo/status', async (_req: Request, res: Response) => {
   const providerStatus = getPortalTokenProviderStatus();
   let tokenValid: boolean | null = null;
   let zaloError: any = null;
-  let zaloMessage = liveZalo ? 'Portal token provider unavailable' : 'Zalo live disabled';
+  let zaloMessage = liveZalo ? 'Zalo access token unavailable' : 'Zalo live disabled';
   if (liveZalo && providerStatus.available) {
     try {
       const token = await getPortalAccessToken();
@@ -53,7 +55,7 @@ router.get('/api/zalo/status', async (_req: Request, res: Response) => {
       const data = await testRes.json();
       zaloError = data?.error ?? null;
       tokenValid = [0, -213, -201].includes(data?.error);
-      zaloMessage = tokenValid ? 'Portal trả token được Zalo chấp nhận' : `Zalo trả về: [${data?.error}] ${data?.message || ''}`;
+      zaloMessage = tokenValid ? 'Zalo chấp nhận token Test Bot đang lưu' : `Zalo trả về: [${data?.error}] ${data?.message || ''}`;
     } catch (error: any) {
       tokenValid = false;
       zaloMessage = error?.message || 'Zalo token check failed';
@@ -64,11 +66,15 @@ router.get('/api/zalo/status', async (_req: Request, res: Response) => {
     tokenValid,
     zaloError,
     zaloMessage,
-    tokenOwner: 'SMS_SERVICE_PORTAL',
-    refreshOwner: 'SMS_SERVICE_PORTAL',
-    localRefreshEnabled: false,
-    localTokenPersistence: false,
+    tokenOwner: 'TEST_BOT',
+    refreshOwner: 'TEST_BOT',
+    localRefreshEnabled: allowRefresh,
+    localTokenPersistence: true,
     tokenProviderAvailable: providerStatus.available,
+    tokenAgeHours: tokenState.lastTokenRefreshTimestamp
+      ? (Date.now() - tokenState.lastTokenRefreshTimestamp) / 3_600_000
+      : null,
+    tokenSync: { ...sharedTokenStatus },
     smsGateway: { configured: Boolean(process.env.SMS_SERVICE_URL && process.env.SMS_SERVICE_CLIENT_KEY), connected: null, statusEndpoint: '/call-monitoring/api/status' },
     database: { connected: Boolean(databaseState.dbPool), type: databaseState.dbPool ? 'PostgreSQL' : 'RAM only' },
     config: { appId: process.env.ZALO_APP_ID || '', hasAppSecret: Boolean(process.env.ZALO_APP_SECRET), liveEnabled: liveZalo },

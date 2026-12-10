@@ -1,6 +1,5 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import express from 'express';
 import { routeConversation } from '../src/chatbot/services/router';
 import { analyzeStaffReply, applyMargin30Percent } from '../src/chatbot/agents/dispatchAgent';
 import {
@@ -24,7 +23,7 @@ import {
   handleCustomerZaloWorkflow,
   handlePartnerZaloMessage,
 } from '../src/chatbot/conversation/orchestrator';
-import { accessGuard, constantTimeEquals, extractAdminPasscodeFromRequest } from '../src/shared/access-guard';
+import { constantTimeEquals } from '../src/shared/access-guard';
 
 test('Zalo OA defaults straight to express; Web keeps GROUP_MENU', async () => {
   const webRes = await routeConversation('Xin chào', [], {}, { channel: 'web' });
@@ -249,23 +248,7 @@ test('Post-quote 4-step phone/payment + parallel VietQR + driver phone completio
   assert.ok(driver.customerMessage?.includes('0909888777'));
 });
 
-test('AccessGuard passcode extraction & timing-safe check', () => {
-  assert.equal(typeof accessGuard, 'function');
+test('timing-safe secret comparison remains available for webhook relay authentication', () => {
   assert.equal(constantTimeEquals('secret-123', 'secret-123'), true);
   assert.equal(constantTimeEquals('secret-123', 'wrong-pass'), false);
-
-  const mockReq1 = {
-    get: (h: string) => (h.toLowerCase() === 'x-admin-passcode' ? 'my-pass' : ''),
-    query: {},
-  } as any;
-  assert.equal(extractAdminPasscodeFromRequest(mockReq1), 'my-pass');
-
-  const mockReq2 = {
-    get: (h: string) => (h.toLowerCase() === 'authorization' ? 'Bearer token-abc' : ''),
-    query: {},
-  } as any;
-  assert.equal(extractAdminPasscodeFromRequest(mockReq2), 'token-abc');
-
-  const app = express();
-  assert.ok(app);
 });

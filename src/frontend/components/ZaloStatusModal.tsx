@@ -29,6 +29,17 @@ interface ZaloStatusData {
   refreshOwner?: string;
   localRefreshEnabled?: boolean;
   localTokenPersistence?: boolean;
+  tokenAgeHours?: number | null;
+  tokenSync?: {
+    state: string;
+    localSaved: boolean;
+    databaseSaved: boolean;
+    portalSaved: boolean;
+    lastUpdatedAt: string | null;
+    lastSyncedAt: string | null;
+    lastSource: string | null;
+    lastError: string | null;
+  };
   zaloError: number | null;
   zaloMessage: string;
   database?: {
@@ -99,11 +110,9 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
     setLoading(true);
     setActionMessage(null);
     try {
-      const passcode = localStorage.getItem('dce_admin_passcode_v1');
-      const headers = passcode ? { 'x-admin-passcode': passcode } : undefined;
       const [res, callMonitoringRes] = await Promise.all([
-        fetch('/api/zalo/status', { headers }),
-        fetch('/call-monitoring/api/status', { headers }).catch(() => null),
+        fetch('/api/zalo/status'),
+        fetch('/call-monitoring/api/status').catch(() => null),
       ]);
       const json: ZaloStatusData = await res.json();
       if (callMonitoringRes?.ok) {
@@ -381,7 +390,7 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                   {isTogglingLive ? 'Đang đổi…' : data?.config.liveEnabled ? 'Tắt gửi thật' : 'Bật gửi thật'}
                 </button>
               </div>
-              <p className="text-xs text-slate-500">Zalo OA và token được quản lý tập trung qua SMS Service / Portal</p>
+              <p className="text-xs text-slate-500">Test Bot quản lý token cục bộ và đồng bộ cập nhật qua SMS Service / Portal</p>
             </div>
           </div>
           <div className="flex items-center gap-1">
@@ -550,14 +559,14 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                   <p className="text-slate-600">
                     Chi tiết: <strong className="font-mono">{data?.zaloMessage || 'Đang kiểm tra...'}</strong>
                   </p>
-                  <p className="text-slate-500 text-[11px]">Access Token do SMS Service / Portal quản lý; Test Bot không tự refresh hoặc lưu token cục bộ.</p>
+                  <p className="text-slate-500 text-[11px]">Test Bot lưu token trong RAM, cache và PostgreSQL; Call Monitoring tiếp tục gửi ZBS qua SMS Service.</p>
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
                 {[
                   ['SMS Service', data?.smsGateway?.connected === true ? 'Đã kết nối' : data?.smsGateway?.connected === false ? 'Mất kết nối' : data?.smsGateway?.configured ? 'Đã cấu hình, chưa xác minh' : 'Chưa cấu hình'],
-                  ['Portal token provider', data?.tokenProviderAvailable ? 'Khả dụng' : 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE'],
+                  ['Token Test Bot', data?.tokenProviderAvailable ? 'Đã có trong bộ nhớ' : 'Chưa được nạp'],
                   ['Zalo Access Token', data?.tokenValid === true ? 'Hợp lệ' : data?.tokenValid === false ? 'Không hợp lệ' : 'Chưa kiểm tra'],
                 ].map(([label, value]) => (
                   <div key={label} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
@@ -569,8 +578,14 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
 
               <div className="rounded-xl border border-blue-200 bg-blue-50 p-4 text-xs text-blue-900">
                 <p className="font-bold">Quản trị token Zalo OA</p>
-                <p className="mt-1">Test Bot không còn đăng nhập OAuth, lưu token hoặc tự làm mới token.</p>
-                <a href="/call-monitoring/" className="mt-3 inline-flex rounded-lg bg-blue-700 px-3 py-2 font-bold text-white hover:bg-blue-800">Mở quản trị SMS Service / Portal</a>
+                <p className="mt-1">Một lần cập nhật sẽ lưu token cho Test Bot và đồng bộ sang Portal qua SMS Service.</p>
+                <a href="/call-monitoring/#tokens" className="mt-3 inline-flex rounded-lg bg-blue-700 px-3 py-2 font-bold text-white hover:bg-blue-800">Dán Token</a>
+                <div className="mt-3 grid grid-cols-1 gap-1 text-[11px]">
+                  <p>Test Bot cache: {data?.tokenSync?.localSaved ? 'Đã lưu' : 'Chưa xác nhận'}</p>
+                  <p>PostgreSQL: {data?.tokenSync?.databaseSaved ? 'Đã lưu' : 'Chưa xác nhận'}</p>
+                  <p>Portal: {data?.tokenSync?.portalSaved ? 'Đã đồng bộ' : 'Chưa xác nhận'}</p>
+                  <p>Trạng thái đồng bộ: {data?.tokenSync?.state || 'NOT_INITIALIZED'}</p>
+                </div>
               </div>
 
               {/* Grid Thông số */}
@@ -621,8 +636,8 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
 
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
                   <span className="text-slate-500 font-medium">Đơn vị sở hữu token</span>
-                  <div className="font-semibold text-slate-800">SMS Service / Portal</div>
-                  <div className="text-[11px] text-amber-700 font-semibold">{data?.tokenProviderAvailable ? 'Provider được cấu hình' : 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE'}</div>
+                  <div className="font-semibold text-slate-800">Test Bot</div>
+                  <div className="text-[11px] text-amber-700 font-semibold">{data?.tokenProviderAvailable ? 'Có Access Token cục bộ' : 'Chưa có Access Token'}</div>
                 </div>
 
                 <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1">
@@ -837,7 +852,7 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                 )}
               </form>
 
-              <a href="/call-monitoring/" className="inline-flex rounded-xl border border-blue-200 px-3 py-2 text-xs font-bold text-blue-700 hover:bg-blue-50">Quản trị Zalo Token</a>
+              <a href="/call-monitoring/#tokens" className="inline-flex rounded-xl border border-blue-200 px-3 py-2 text-xs font-bold text-blue-700 hover:bg-blue-50">Dán Token</a>
             </div>
           )}
 
@@ -956,9 +971,9 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
             <section className="space-y-3 text-xs text-slate-700 leading-relaxed">
               <div className="rounded-xl border border-blue-200 bg-blue-50 p-4">
                 <h4 className="font-bold text-slate-900">Quản lý token Zalo OA</h4>
-                <p className="mt-2">SMS Service / Portal là chủ sở hữu Access Token và Refresh Token. Test Bot không thực hiện OAuth refresh, không lưu token trong PostgreSQL hoặc file cục bộ.</p>
-                <p className="mt-2">API đọc Access Token của Portal chưa được xác nhận trong hợp đồng hiện có. Vì vậy gửi tin Zalo thật sẽ báo <code>PORTAL_TOKEN_PROVIDER_UNAVAILABLE</code> cho đến khi API đọc token được triển khai và cấu hình xác nhận.</p>
-                <a href="/call-monitoring/" className="mt-3 inline-flex rounded-lg bg-blue-700 px-3 py-2 font-bold text-white">Mở quản trị SMS Service / Portal</a>
+                <p className="mt-2">Test Bot dùng token đã nạp vào RAM, phục hồi từ cache hoặc PostgreSQL, và đồng bộ cặp cập nhật thủ công sang Portal qua SMS Service.</p>
+                <p className="mt-2">Tự động refresh hiện đang khóa cho tới khi xác nhận SMS Service và các deployment khác không refresh cùng OA/App.</p>
+                <a href="/call-monitoring/#tokens" className="mt-3 inline-flex rounded-lg bg-blue-700 px-3 py-2 font-bold text-white">Dán Token</a>
               </div>
             </section>
           )}

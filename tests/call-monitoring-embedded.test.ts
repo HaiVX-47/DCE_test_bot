@@ -6,7 +6,8 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'nod
 import os from 'node:os';
 import path from 'node:path';
 import { createCallMonitoringRouter } from '../src/modules/call-monitoring/routes';
-import { createPortalTokenProvider } from '../src/modules/zalo/portal-token-provider';
+import { getPortalAccessToken, getPortalTokenProviderStatus } from '../src/modules/zalo/portal-token-provider';
+import { tokenState } from '../src/modules/zalo/state';
 import { loadDotEnv, makeConfig } from '../call-monitoring-service/src/config-core.js';
 import { createCallMonitoringService } from '../call-monitoring-service/src/service.js';
 
@@ -96,28 +97,19 @@ test('Express router serves embedded API and token-admin can consume the body st
   }
 });
 
-test('Portal token provider stays unavailable without confirmed API contract and makes no request', async () => {
-  let requests = 0;
-  const provider = createPortalTokenProvider({
-    endpoint: 'https://portal.dichung.vn/api/sms/v1/zalo/access_token',
-    clientKey: 'test-key', oaId: '123456789012345', apiConfirmed: false,
-  }, async () => { requests++; return new Response(JSON.stringify({ access_token: 'secret' })); });
-  await assert.rejects(provider.getAccessToken(), /PORTAL_TOKEN_PROVIDER_UNAVAILABLE/u);
-  assert.equal(requests, 0);
-  assert.deepEqual(provider.getStatus(), {
-    owner: 'SMS_SERVICE_PORTAL', available: false, configured: false,
-    error: 'PORTAL_TOKEN_PROVIDER_UNAVAILABLE',
+test('token provider reads only Test Bot local memory and never calls an assumed Portal read API', async () => {
+  const previous = tokenState.currentZaloAccessToken;
+  tokenState.currentZaloAccessToken = '';
+  await assert.rejects(getPortalAccessToken(), /ZALO_ACCESS_TOKEN_UNAVAILABLE/u);
+  assert.deepEqual(getPortalTokenProviderStatus(), {
+    owner: 'TEST_BOT', available: false, configured: false,
+    source: 'LOCAL_TOKEN_STATE', portalSynced: false,
+    syncState: 'NOT_INITIALIZED', error: 'ZALO_ACCESS_TOKEN_UNAVAILABLE',
   });
-});
-
-test('Portal token provider enforces HTTPS and the confirmed Portal host', async () => {
-  let requests = 0;
-  const provider = createPortalTokenProvider({
-    endpoint: 'https://example.invalid/token', clientKey: 'test-key',
-    oaId: '123456789012345', apiConfirmed: true,
-  }, async () => { requests++; return new Response('{}'); });
-  await assert.rejects(provider.getAccessToken(), /PORTAL_TOKEN_ENDPOINT_INVALID/u);
-  assert.equal(requests, 0);
+  tokenState.currentZaloAccessToken = 'test-access-token-value';
+  assert.equal(await getPortalAccessToken(), 'test-access-token-value');
+  assert.equal(getPortalTokenProviderStatus().source, 'LOCAL_TOKEN_STATE');
+  tokenState.currentZaloAccessToken = previous;
 });
 
 

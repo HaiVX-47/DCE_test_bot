@@ -1,6 +1,5 @@
 import { timingSafeEqual } from 'node:crypto';
-import type { Request, Response, NextFunction } from 'express';
-import { liveZalo, tokenMode, databaseEnabled, adminPasscode } from '../config/env';
+import { liveZalo, tokenMode, databaseEnabled } from '../config/env';
 import { runtime } from '../config/runtime';
 
 export function constantTimeEquals(a: string, b: string): boolean {
@@ -10,10 +9,7 @@ export function constantTimeEquals(a: string, b: string): boolean {
 }
 
 export function validateConfiguration() {
-  if (process.env.NODE_ENV === 'production' && !process.env.ADMIN_PASSCODE?.trim()) {
-    console.warn('[Config] ADMIN_PASSCODE is missing. Admin APIs are locked.');
-  }
-  if (!['disabled', 'access_only', 'portal_managed'].includes(tokenMode)) {
+  if (!['disabled', 'access_only', 'local_owner'].includes(tokenMode)) {
     throw new Error('Unknown runtime.zalo.tokenMode');
   }
   if (liveZalo && tokenMode === 'disabled') {
@@ -28,83 +24,4 @@ export function validateConfiguration() {
       throw new Error('Remote DB disabled; use dedicated local development DB');
     }
   }
-}
-
-export function extractAdminPasscodeFromRequest(req: Request): string {
-  const headerPass = req.get('x-admin-passcode') || req.get('x-admin-key') || '';
-  if (headerPass) return headerPass.trim();
-  const auth = req.get('authorization') || '';
-  if (auth.toLowerCase().startsWith('bearer ')) {
-    return auth.slice(7).trim();
-  }
-  const queryPass = typeof req.query.passcode === 'string' ? req.query.passcode : '';
-  return queryPass.trim();
-}
-
-export function isAdminAuthorized(req: Request): boolean {
-  // Keep developer-local setup convenient, but never expose admin APIs without
-  // a configured passcode when the service is reachable over the public tunnel.
-  if (!adminPasscode) return process.env.NODE_ENV !== 'production';
-  const supplied = extractAdminPasscodeFromRequest(req);
-  if (!supplied) return false;
-  return constantTimeEquals(supplied, adminPasscode);
-}
-
-function requiresAdminAuth(pathNormalized: string): boolean {
-  if (pathNormalized.startsWith('/call-monitoring/api/')) return true;
-
-  if (
-    pathNormalized.startsWith('/api/crm') ||
-    pathNormalized.startsWith('/api/config') ||
-    pathNormalized.startsWith('/api/express-basic/') ||
-    pathNormalized.startsWith('/api/ops') ||
-    pathNormalized.startsWith('/api/db') ||
-    pathNormalized.startsWith('/api/dispatch') ||
-    pathNormalized.startsWith('/api/pricing/routes') ||
-    pathNormalized === '/api/asterisk/calls' ||
-    pathNormalized === '/api/zalo/status' ||
-    pathNormalized === '/api/zalo/live' ||
-    pathNormalized === '/api/zalo/update-token' ||
-    pathNormalized === '/api/zalo/refresh-now' ||
-    pathNormalized === '/api/zalo/send-order-bill' ||
-    pathNormalized.startsWith('/api/zalo/oauth')
-  ) {
-    return true;
-  }
-
-  // /api/orders/* EXCEPT public 1-click portals (/quote, /payment) and notify-ops? Note notify-ops is admin/internal too
-  if (pathNormalized === '/api/orders' || pathNormalized.startsWith('/api/orders/')) {
-    if (/^\/api\/orders\/[^/]+\/(?:quote|payment)$/.test(pathNormalized)) {
-      return false;
-    }
-    return true;
-  }
-
-  return false;
-}
-
-export function accessGuard(
-  req: Request,
-  res: Response,
-  next: NextFunction
-) {
-  const p = req.path.toLowerCase().replace(/\/+$/, '') || '/';
-
-  // Zalo redirects the browser directly to this one-time callback, so it
-  // cannot carry the CRM passcode header. The route itself requires a live,
-  // unexpired OAuth state issued by /login.
-  if (requiresAdminAuth(p) && !isAdminAuthorized(req)) {
-    if (!adminPasscode) {
-      return res.status(503).json({
-        error: 'ADMIN_AUTH_NOT_CONFIGURED',
-        message: 'API quản trị đang khóa vì chưa cấu hình ADMIN_PASSCODE.',
-      });
-    }
-    return res.status(401).json({
-      error: 'ADMIN_AUTH_REQUIRED',
-      message: 'Cần xác thực mật khẩu quản trị (ADMIN_PASSCODE) để truy cập mục này.',
-    });
-  }
-
-  next();
 }

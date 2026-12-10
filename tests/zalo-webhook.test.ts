@@ -12,7 +12,6 @@ import { inMemoryCustomers } from '../src/modules/customer/state';
 import { clearTestSessionsForTests, findTestSession } from '../src/chatbot/conversation/test-session';
 import { runtime } from '../src/config/runtime';
 import { getOAuthRedirectUri } from '../src/modules/zalo/routes';
-import { accessGuard } from '../src/shared/access-guard';
 
 const APP_ID = 'test-zalo-app-id';
 const APP_SECRET = 'test-zalo-app-secret';
@@ -292,10 +291,10 @@ test('relayed #test creates an isolated sandbox and duplicate message IDs stay d
 test('Compose attaches only the app to the shared relay network and deploy ensures that network exists', async () => {
   const compose = await readFile(new URL('../docker-compose.yml', import.meta.url), 'utf8');
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
-  assert.match(compose, /"2700:2700"/u);
+  assert.match(compose, /"2701:2700"/u);
   assert.match(compose, /pg_data:/u);
   assert.match(compose, /@postgres:2732/u);
-  assert.match(compose, /ADMIN_PASSCODE: \$\{ADMIN_PASSCODE:-\}/u);
+  assert.doesNotMatch(compose, /ADMIN_PASSCODE/u);
   assert.match(compose, /APP_URL: \$\{APP_URL:\?APP_URL must be configured\}/u);
   assert.match(compose, /GEMINI_API_KEY: \$\{GEMINI_API_KEY:-\}/u);
   assert.match(compose, /ZALO_APP_ID: \$\{ZALO_APP_ID:-\}/u);
@@ -312,24 +311,22 @@ test('Compose attaches only the app to the shared relay network and deploy ensur
   assert.match(deploy, /docker network inspect dce-webhook-relay/u);
   assert.match(deploy, /docker network create dce-webhook-relay/u);
   assert.match(deploy, /cd ~\/dichung-ai-stack\/DCE_test_bot[\s\S]*?\[ ! -f \.env \]/u);
-  assert.match(deploy, /ADMIN_PASSCODE: MISSING/u);
-  assert.match(deploy, /ADMIN_PASSCODE: CONFIGURED/u);
+  assert.doesNotMatch(deploy, /ADMIN_PASSCODE/u);
   assert.match(deploy, /RELAY_SECRET: MISSING/u);
   assert.doesNotMatch(deploy, /cp\s+.*\.env|scp\s+.*\.env/u);
 });
 
-test('public URLs derive from APP_URL and production admin APIs fail closed without authorization', () => {
+test('public URLs derive from APP_URL and legacy admin passcode configuration is absent', async () => {
   const previousAppUrl = process.env.APP_URL;
   const previousNodeEnv = process.env.NODE_ENV;
   process.env.APP_URL = 'https://test.example.invalid';
   process.env.NODE_ENV = 'production';
   try {
     assert.equal(getOAuthRedirectUri({} as express.Request), 'https://test.example.invalid/api/zalo/oauth/callback');
-    let statusCode = 0;
-    const req = { path: '/api/crm/customers', query: {}, get: () => '' } as any;
-    const res = { status(code: number) { statusCode = code; return this; }, json() { return this; } } as any;
-    accessGuard(req, res, () => assert.fail('Admin API must not pass without authentication in production'));
-    assert.ok(statusCode === 401 || statusCode === 503);
+    const compose = await readFile(new URL('../docker-compose.yml', import.meta.url), 'utf8');
+    const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
+    assert.doesNotMatch(compose, /ADMIN_PASSCODE/u);
+    assert.doesNotMatch(deploy, /ADMIN_PASSCODE/u);
   } finally {
     if (previousAppUrl === undefined) delete process.env.APP_URL;
     else process.env.APP_URL = previousAppUrl;

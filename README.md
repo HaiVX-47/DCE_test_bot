@@ -56,7 +56,7 @@ Required or relevant settings:
 
 - `PORT=2700`, `HOST=0.0.0.0`, `NODE_ENV=production`.
 - `APP_URL`: public HTTPS base URL for Test Bot Forms/OAuth. Do not use the production domain or a temporary tunnel as a permanent deployment URL.
-- `ADMIN_PASSCODE`: set a strong value before exposing the admin UI/API.
+- Admin UI/API no longer uses an application password. Restrict dashboard and admin API access at the network/proxy layer (VPN, SSH tunnel, or private network) before deployment.
 - `GEMINI_API_KEY`: Gemini API credential.
 - `DATABASE_URL` or the Compose PostgreSQL variables when database-backed CRM/Human Pause persistence is needed.
 - `ZALO_APP_ID`, `ZALO_APP_SECRET`, `ZALO_OA_ACCESS_TOKEN`, `ZALO_REFRESH_TOKEN`: Test Bot's own Zalo credentials. Do not copy production credentials unless intentionally configuring the same OA and accepting the resulting webhook/send behavior.

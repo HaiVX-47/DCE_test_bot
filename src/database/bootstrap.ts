@@ -16,6 +16,7 @@ import { supplierState } from '../modules/supplier/state';
 import { paymentState } from '../modules/payment/state';
 import { asteriskState, inMemoryCallLogs } from '../modules/asterisk/state';
 import { pricingState } from '../modules/pricing/state';
+import { tokenState } from '../modules/zalo/state';
 
 export async function initDatabaseAndRestore() {
   if (!databaseState.dbPool) return;
@@ -34,6 +35,26 @@ export async function initDatabaseAndRestore() {
         `INSERT INTO bot_settings (key, value, updated_at) VALUES ('zalo_live', $1, NOW()) ON CONFLICT (key) DO NOTHING`,
         [String(liveZalo)]
       );
+    }
+
+    // Restore one coherent Access/Refresh token pair from the same DB row.
+    // The file recovery cache is compared later and may be newer.
+    try {
+      const tokenResult = await databaseState.dbPool.query(
+        `SELECT access_token, refresh_token, updated_at FROM zalo_auth WHERE id = 'default' LIMIT 1`
+      );
+      const saved = tokenResult.rows[0];
+      const updatedAt = saved?.updated_at ? new Date(saved.updated_at).getTime() : NaN;
+      if (typeof saved?.access_token === 'string' && saved.access_token &&
+          typeof saved?.refresh_token === 'string' && saved.refresh_token &&
+          Number.isFinite(updatedAt) && updatedAt > tokenState.lastTokenRefreshTimestamp) {
+        tokenState.currentZaloAccessToken = saved.access_token;
+        tokenState.currentZaloRefreshToken = saved.refresh_token;
+        tokenState.lastTokenRefreshTimestamp = updatedAt;
+        tokenState.syncMetadata = null;
+      }
+    } catch {
+      console.warn('[Database] Không khôi phục được Zalo Token.');
     }
 
     // 1. Restore active sessions from PostgreSQL (skip sessions expired past 24h fixed window)

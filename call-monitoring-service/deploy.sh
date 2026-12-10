@@ -94,8 +94,6 @@ validate_configuration() {
   fi
   if [[ "${TOKEN_ADMIN_ENABLED:-false}" == true ]]; then
     [[ -n "${SMS_SERVICE_ADMIN_CLIENT_KEY:-}" && "${SMS_SERVICE_ADMIN_CLIENT_KEY}" != CHANGE_ME* ]] || fail 'SMS_SERVICE_ADMIN_CLIENT_KEY missing for token admin UI.'
-    admin_password="${TOKEN_ADMIN_PASSWORD:-}"
-    [[ "${#admin_password}" -ge 16 && "${admin_password}" != CHANGE_ME* ]] || fail 'Set TOKEN_ADMIN_PASSWORD (minimum 16 characters).'
   fi
 }
 
