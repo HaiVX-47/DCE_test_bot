@@ -1,6 +1,6 @@
 import { safeDetail } from '../../chains/trace';
 import type { AITraceStep } from '../../../shared/types';
-import { expandMapsUrl } from '../../../shared/data/googleMapsLinks';
+import { expandMapsUrl, isAllowedGoogleMapsUrl } from '../../../shared/data/googleMapsLinks';
 import {
   extractGoogleMapsMetadata,
   parseGoogleMapsLocation,
@@ -24,25 +24,8 @@ export interface ExpressAddressResolution {
   geminiCalls: 0;
   tokenUsage: { promptTokenCount: 0; candidatesTokenCount: 0; totalTokenCount: 0 };
 }
-
-const MAPS_HOSTS = new Set([
-  'maps.app.goo.gl', 'goo.gl', 'maps.google.com', 'google.com', 'www.google.com',
-  'maps.google.com.vn', 'google.com.vn', 'www.google.com.vn',
-]);
 const isUrl = (value: string) => /^https?:\/\//iu.test(value);
 const isCoordinate = (value: string) => /^(?:loc:)?\s*-?\d{1,2}\.\d{3,8}\s*,\s*-?\d{1,3}\.\d{3,8}\s*$/iu.test(value);
-
-function allowedMapsUrl(value: string): boolean {
-  try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' || !MAPS_HOSTS.has(url.hostname.toLowerCase())) return false;
-    return ['maps.app.goo.gl', 'goo.gl'].includes(url.hostname.toLowerCase())
-      ? url.pathname.length > 1
-      : url.pathname.toLowerCase().startsWith('/maps');
-  } catch {
-    return false;
-  }
-}
 
 function issueFor(field: ExpressAddressField, code: string): FormValidationIssue {
   const label = field === 'pickup' ? 'điểm lấy hàng' : 'điểm giao hàng';
@@ -91,7 +74,7 @@ export async function resolveExpressBasicAddress(
   } else if (value.length > 2_000) {
     issueCode = 'VALUE_TOO_LONG';
   } else if (isUrl(value)) {
-    if (!allowedMapsUrl(value)) {
+    if (!isAllowedGoogleMapsUrl(value)) {
       issueCode = 'ADDRESS_URL_NOT_ALLOWED';
       resolutionSource = 'UNRESOLVED';
     } else {

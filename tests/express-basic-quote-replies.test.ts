@@ -61,3 +61,41 @@ test('summary shows package groups and multiplies per-package weight for the quo
   assert.match(summary, /Tổng số kiện: 8/u);
   assert.match(summary, /Tổng khối lượng: 80 kg/u);
 });
+
+test('Maps quote addresses show only the city resolved for the same original URL', () => {
+  const pickup = 'https://maps.app.goo.gl/pickup';
+  const destination = 'https://maps.app.goo.gl/destination';
+  const draft = {
+    ...snapshot,
+    pickup,
+    destination,
+    addressResolution: {
+      pickup: { rawAddress: pickup, normalizedAddress: pickup, city: 'Hà Nội', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
+      destination: { rawAddress: destination, normalizedAddress: destination, city: 'Hải Phòng', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
+    },
+  };
+  const summary = formatShippingSummary(draft);
+  assert.match(summary, new RegExp(`${pickup.replaceAll('.', '\\.')} \\(Hà Nội\\)`, 'u'));
+  assert.match(summary, new RegExp(`${destination.replaceAll('.', '\\.')} \\(Hải Phòng\\)`, 'u'));
+});
+
+test('quote formatting does not attach a stale city or current-draft city to another Maps URL', () => {
+  const oldUrl = 'https://maps.app.goo.gl/old';
+  const newUrl = 'https://maps.app.goo.gl/new';
+  const oldQuoteDraft = {
+    ...snapshot,
+    pickup: oldUrl,
+    addressResolution: {
+      pickup: { rawAddress: oldUrl, normalizedAddress: oldUrl, city: 'Hải Phòng', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
+    },
+  };
+  const currentDraft = {
+    ...snapshot,
+    pickup: newUrl,
+    addressResolution: {
+      pickup: { rawAddress: newUrl, normalizedAddress: newUrl, city: 'Hà Nội', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
+    },
+  };
+  assert.match(formatShippingSummary(oldQuoteDraft), new RegExp(`${oldUrl.replaceAll('.', '\\.')} \\(Hải Phòng\\)`,'u'));
+  assert.doesNotMatch(formatShippingSummary({ ...currentDraft, addressResolution: oldQuoteDraft.addressResolution }), /\(Hà Nội\)|\(Hải Phòng\)/u);
+});

@@ -12,9 +12,17 @@ import type { PublicQuoteRecord, QuoteCalculationInput, QuoteCalculationOutcome,
 const hashPricingContext = () => createHash('sha256').update(JSON.stringify(pricingState.activeStandardRoutes)).digest('hex');
 const quoteIsUnexpired = (quote: QuoteRecord, now = Date.now()) => quote.expiresAt === null || quote.expiresAt > now;
 function pricingFields(draft: ExpressBasicSession['draft']) {
+  const resolvedCity = (field: 'pickup' | 'destination') => {
+    const resolution = draft.addressResolution?.[field];
+    return resolution?.rawAddress.trim() === draft[field].trim() && resolution.status === 'RESOLVED'
+      ? resolution.city || null
+      : null;
+  };
   return {
     pickup: draft.pickup,
+    pickupCity: resolvedCity('pickup'),
     destination: draft.destination,
+    destinationCity: resolvedCity('destination'),
     deliveryTime: draft.deliveryTime,
     items: draft.items,
   };
@@ -105,6 +113,17 @@ function changedFieldsFromSnapshot(current: ExpressBasicSession['draft'], previo
   const fields: string[] = [];
   for (const key of ['pickup', 'destination', 'deliveryTime'] as const) {
     if (current[key] !== previous.draftSnapshot[key]) fields.push(key);
+  }
+  for (const key of ['pickup', 'destination'] as const) {
+    const currentResolution = current.addressResolution?.[key];
+    const previousResolution = previous.draftSnapshot.addressResolution?.[key];
+    const currentCity = currentResolution?.rawAddress.trim() === current[key].trim() && currentResolution.status === 'RESOLVED'
+      ? currentResolution.city || null
+      : null;
+    const previousCity = previousResolution?.rawAddress.trim() === previous.draftSnapshot[key].trim() && previousResolution.status === 'RESOLVED'
+      ? previousResolution.city || null
+      : null;
+    if (current[key] === previous.draftSnapshot[key] && currentCity !== previousCity) fields.push(key);
   }
   if (JSON.stringify(current.items) !== JSON.stringify(previous.draftSnapshot.items)) fields.push('items');
   return fields;

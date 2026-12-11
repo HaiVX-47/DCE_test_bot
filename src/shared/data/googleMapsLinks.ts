@@ -5,6 +5,20 @@ const ALLOWED_MAP_HOSTS = new Set([
   'maps.google.com.vn', 'google.com', 'google.com.vn',
 ]);
 
+/** Validate a customer-supplied HTTPS Google Maps URL without performing network I/O. */
+export function isAllowedGoogleMapsUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw.trim());
+    if (url.protocol !== 'https:' || url.username || url.password || url.port
+      || !ALLOWED_MAP_HOSTS.has(url.hostname.toLowerCase())) return false;
+    return ['maps.app.goo.gl', 'goo.gl'].includes(url.hostname.toLowerCase())
+      ? url.pathname.length > 1
+      : url.pathname.toLowerCase().startsWith('/maps');
+  } catch {
+    return false;
+  }
+}
+
 /** Safely expand only allowlisted HTTPS Google Maps short links. */
 export async function expandMapsUrl(raw: string): Promise<{ url: URL; followed: string[] } | null> {
   const match = raw.match(/https:\/\/[^\s<>()[\]]+/iu);
