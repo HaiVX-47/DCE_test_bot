@@ -50,6 +50,7 @@ export async function handleZaloConversationEvent(
   auth: { authenticated?: boolean } = {},
   dependencies: { processExpressBasic?: typeof processExpressBasic; sendPauseNotice?: typeof sendPauseNotice } = {},
 ): Promise<void> {
+  const inboundReceivedAt = Date.now();
   const { event_name, user_id_by_app, sender, recipient, message } = payload || {};
   const eventSource = classifyZaloEvent(payload);
   if (eventSource === 'OA_ADMIN') {
@@ -116,6 +117,7 @@ export async function handleZaloConversationEvent(
         aliases: authenticatedAliases,
         text: userText,
         messageId: String(message?.msg_id || '').trim(),
+        receivedAt: inboundReceivedAt,
       });
       if (testHandled) return;
     }
@@ -308,6 +310,7 @@ export async function handleZaloConversationEvent(
           channel: 'ZALO',
           deferTokenRegistry: true,
           shouldContinue: () => generationStillCurrent('EXPRESS_BASIC_IN_FLIGHT'),
+          receivedAt: inboundReceivedAt,
         });
         // The Ops send is an external side effect. Preserve its one-shot marker
         // even if a generation/handover guard discards the rest of this turn.

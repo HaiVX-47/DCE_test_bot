@@ -52,6 +52,7 @@ test('Express router serves embedded API and token-admin can consume the body st
     getStatus: () => ({ ami: { connected: false }, zbs: { enabled: false } }),
     getEvents: () => ({ events: [] }),
     setZbsEnabled: (enabled: boolean) => ({ enabled }),
+    checkZbsStatus: async () => ({ state: 'UNVERIFIED', connected: true }),
     tokenAdmin: {
       publicStatus: () => ({ enabled: true, configured: true }),
       async update(req: NodeJS.ReadableStream & { headers: Record<string, string | string[] | undefined> }) {
@@ -72,6 +73,9 @@ test('Express router serves embedded API and token-admin can consume the body st
     const response = await fetch(`${base}/status`, { signal: AbortSignal.timeout(1000) });
     assert.equal(response.status, 200);
     assert.deepEqual(await response.json(), { ami: { connected: false }, zbs: { enabled: false } });
+    const zbsCheck = await fetch(`${base}/zbs/status/check`, { method: 'POST', signal: AbortSignal.timeout(1000) });
+    assert.equal(zbsCheck.status, 200);
+    assert.deepEqual(await zbsCheck.json(), { success: true, status: { state: 'UNVERIFIED', connected: true } });
     const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1000) });
     assert.equal(health.status, 503);
     const token = await fetch(`${base}/admin/zalo/token`, {

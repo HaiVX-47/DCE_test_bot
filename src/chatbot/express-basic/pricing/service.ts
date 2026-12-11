@@ -41,9 +41,13 @@ const mergeIssues = (issues: QuoteCalculationOutcome['validation']['rejected'], 
 };
 
 export function getCurrentValidation(session: ExpressBasicSession) {
-  const base = validateExpressDraft(session.draft);
+  const base = validateExpressDraft(session.draft, { validatedDeliveryTime: session.validatedDeliveryTime });
   const blockingPending = (session.pendingUpdateIssues || []).filter((issue) => isCompletenessBlockingIssue(issue, session.draft));
-  const rejected = mergeIssues(base.rejected, blockingPending);
+  const pendingDeliveryTimeIssue = blockingPending.some((issue) => issue.field === 'deliveryTime');
+  const rejected = mergeIssues(
+    base.rejected.filter((issue) => !(pendingDeliveryTimeIssue && issue.field === 'deliveryTime')),
+    blockingPending,
+  );
   return { status: rejected.length ? 'NEED_CLARIFICATION' as const : 'VALID' as const, accepted: base.accepted, rejected };
 }
 

@@ -12,6 +12,7 @@ import { sendExpressBasicOpsNotification, type OpsMessageSender } from './ops-no
 import { createEmptyDraft, clearResolvedPendingUpdateIssues, isCompletenessBlockingIssue, rememberPendingUpdateIssues, updateDraft } from './draft';
 import { resolveExpressBasicAddress } from './info/address';
 import { validateConversationAnalysis, validateFinalResponse, type IgnoredGeminiField } from './validator';
+import { formatVietnamCurrentDateTime, GEMINI_TIME_VALIDATOR_TIMEZONE, validateDeliveryTime } from './time-validator';
 import { buildGeminiQuoteContext, getCurrentValidation, getValidCurrentQuote, isPriceInquiry, maybeGenerateQuote, toPublicQuote } from './pricing/service';
 import type { QuoteRecord } from './pricing/types';
 
@@ -80,7 +81,7 @@ function response(session: ExpressBasicSession, reply: string, startedAt: number
   };
 }
 
-export interface ExpressBasicProcessOptions { channel?: 'WEB_TEST' | 'ZALO'; deferTokenRegistry?: boolean; shouldContinue?: () => Promise<boolean> | boolean; opsMessageSender?: OpsMessageSender }
+export interface ExpressBasicProcessOptions { channel?: 'WEB_TEST' | 'ZALO'; deferTokenRegistry?: boolean; shouldContinue?: () => Promise<boolean> | boolean; opsMessageSender?: OpsMessageSender; receivedAt?: number }
 
 const isEmpty = (value: unknown) => value === null || value === undefined || value === '';
 function hasCustomerFields(analysis: ExpressBasicAnalysis): boolean {
@@ -197,6 +198,7 @@ function collectAcceptedFields(before: ExpressBasicDraft, after: ExpressBasicDra
 }
 
 export async function processExpressBasic(session: ExpressBasicSession, message: string, call: ModelCall = callGemini, options: ExpressBasicProcessOptions = {}): Promise<ExpressBasicResponse> {
+  const receivedAt = options.receivedAt ?? Date.now();
   const startedAt = Date.now();
   const steps: AITraceStep[] = [];
   const tokenTotals: TokenTotals = { thoughtsTokenCount: 0, promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 };
@@ -275,6 +277,64 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       detail: safeDetail({ fieldsPresent: Object.keys(analysis.fields), unresolvedFields: analysis.unresolvedFields, ignoredFields: analysis.ignoredFields || [] }),
     });
 
+    const extractedDeliveryTime = analysis.fields.deliveryTime;
+    let trustedDeliveryTime = false;
+    let deliveryTimeIssue: FormValidationIssue | null = null;
+    if (extractedDeliveryTime !== null) {
+      const currentDeliveryTimeIssue = getCurrentValidation(session).rejected.some((issue) => issue.field === 'deliveryTime');
+      const sameAlreadyValidValue = extractedDeliveryTime === session.draft.deliveryTime
+        && session.validatedDeliveryTime === extractedDeliveryTime
+        && !currentDeliveryTimeIssue;
+      if (!sameAlreadyValidValue) {
+        const timeInput = {
+          currentDateTime: formatVietnamCurrentDateTime(receivedAt),
+          timezone: GEMINI_TIME_VALIDATOR_TIMEZONE,
+          deliveryTime: extractedDeliveryTime,
+        } as const;
+        await stillCurrent('BEFORE_TIME_VALIDATION');
+        geminiFailureStage = 'TIME_VALIDATION';
+        try {
+          const timeCall: ModelCall = async (system, input, schema, callOptions) => {
+            await stillCurrent('BEFORE_TIME_VALIDATION_CALL');
+            geminiCallCount += 1;
+            geminiFailureStage = 'TIME_VALIDATION';
+            const result = await call(system, input, schema, callOptions);
+            addUsage(tokenTotals, result.detail);
+            await stillCurrent('AFTER_TIME_VALIDATION_CALL');
+            return result;
+          };
+          const timeResult = await validateDeliveryTime(timeInput, timeCall);
+          await stillCurrent('AFTER_TIME_VALIDATION');
+          steps.push({ ...timeResult.trace, detail: traceDetail(timeResult.trace.detail) as Record<string, unknown> });
+          if (timeResult.output.valid) {
+            trustedDeliveryTime = true;
+          } else {
+            deliveryTimeIssue = {
+              field: 'deliveryTime',
+              code: 'DELIVERY_TIME_NEED_CLARIFICATION',
+              message: timeResult.output.reply || 'Thời gian giao nhận chưa rõ; vui lòng hỏi lại khách hàng.',
+            };
+          }
+        } catch (error) {
+          if (error instanceof Error && error.message === 'EXPRESS_BASIC_SUPERSEDED') throw error;
+          const failure = error instanceof ChainError ? error : new ChainError('GEMINI_ERROR', errorDetail(error));
+          const timeTrace = (failure as ChainError & { timeValidationTrace?: { node: string; status: 'error'; reason: string; elapsedMs: number; detail: Record<string, unknown> } }).timeValidationTrace;
+          if (timeTrace) {
+            const failedUsage = timeTrace.detail.tokenUsage;
+            if (failedUsage && typeof failedUsage === 'object') {
+              addUsage(tokenTotals, { metadata: failedUsage as Record<string, unknown> });
+            }
+            steps.push({ ...timeTrace, detail: traceDetail(timeTrace.detail) as Record<string, unknown> });
+          }
+          geminiFailureCode = failure.code;
+          geminiFailureStage = 'TIME_VALIDATION';
+          throw failure;
+        }
+      } else {
+        trustedDeliveryTime = session.validatedDeliveryTime === extractedDeliveryTime;
+      }
+    }
+
     if (session.status === 'CLOSED' && !analysis.stopRequested && hasCustomerFields(analysis)) {
       session.formSent = false;
       session.formToken = null;
@@ -284,6 +344,7 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       session.history = [];
       session.quoteHistory = [];
       session.pendingUpdateIssues = [];
+      session.validatedDeliveryTime = undefined;
       session.quoteDelivery = {};
       session.opsNotification = undefined;
       session.lastValidation = undefined;
@@ -294,7 +355,8 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
     const beforeDraft = structuredClone(session.draft);
     const beforeValidation = getCurrentValidation(session);
     const draftPatch: Record<string, unknown> = {};
-    for (const field of ['pickup', 'destination', 'deliveryTime', 'notes'] as const) if (analysis.fields[field] !== null) draftPatch[field] = analysis.fields[field];
+    for (const field of ['pickup', 'destination', 'notes'] as const) if (analysis.fields[field] !== null) draftPatch[field] = analysis.fields[field];
+    if (extractedDeliveryTime !== null && !deliveryTimeIssue) draftPatch.deliveryTime = extractedDeliveryTime;
     if (analysis.fields.items !== null) draftPatch.items = analysis.fields.items;
     const addressUpdates: Partial<Record<'pickup' | 'destination', import('../../modules/forms/express/types').ExpressAddressResolutionState>> = {};
     for (const field of ADDRESS_FIELDS) {
@@ -308,7 +370,7 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       else delete draftPatch[field];
     }
 
-    const draftUpdate = updateDraft(session, draftPatch, 'CHAT', addressUpdates);
+    const draftUpdate = updateDraft(session, draftPatch, 'CHAT', addressUpdates, { trustedDeliveryTime });
     clearResolvedPendingUpdateIssues(session, draftUpdate.acceptedFields);
     const contactUpdate = applyContacts(session.draft as ExpressBasicDraft, analysis.fields);
     // Keep a stale-quote blocker only when the ignored field is corroborated
@@ -318,9 +380,10 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       analysis.ignoredFields || [], firstCall.value, draftUpdate.acceptedFields,
     );
     const unresolvedFields = normalizeUnresolved(analysis, draftUpdate.rejectedFields, session.draft as ExpressBasicDraft);
-    rememberPendingUpdateIssues(session, [...draftUpdate.rejectedFields, ...ignoredRequired, ...unresolvedFields], session.draft as ExpressBasicDraft);
+    rememberPendingUpdateIssues(session, [...draftUpdate.rejectedFields, ...(deliveryTimeIssue ? [deliveryTimeIssue] : []), ...ignoredRequired, ...unresolvedFields], session.draft as ExpressBasicDraft);
     const rejectedFields = [
       ...draftUpdate.rejectedFields.map((issue) => ({ field: issue.field, value: analysis.fields[issue.field as keyof ExpressBasicAnalysis['fields']] ?? null, code: issue.code, reason: issue.message })),
+      ...(deliveryTimeIssue ? [{ field: deliveryTimeIssue.field, value: extractedDeliveryTime, code: deliveryTimeIssue.code, reason: deliveryTimeIssue.message }] : []),
       ...contactUpdate.rejected,
       ...unresolvedFields,
       ...ignoredRequired,
@@ -456,8 +519,10 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
     const errorCode = geminiFailureCode || (error instanceof ChainError ? error.code : error instanceof Error && error.message.startsWith('EXPRESS_BASIC_') ? error.message : 'GEMINI_ERROR');
     const elapsedMs = Date.now() - startedAt;
     const structuredError = error instanceof ChainError ? { code: error.code, detail: error.detail } : errorDetail(error);
-    const failedFinalCall = geminiFailureStage === 'FINAL_RESPONSE_VALIDATION' || (geminiCallCount >= 2 && !geminiFailureStage.startsWith('ADDRESS_'));
-    steps.push({ node: failedFinalCall ? 'gemini_final_response' : 'gemini_conversation', status: 'error', reason: errorCode, elapsedMs, detail: safeDetail({ callStage: geminiFailureStage, callCount: geminiCallCount, systemPrompt: failedFinalCall ? EXPRESS_BASIC_FINAL_SYSTEM : EXPRESS_BASIC_SYSTEM, requestConfig: { model: chatbotAI.gemini.model, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: chatbotAI.gemini.timeoutMs }, errorCode, error: structuredError }) });
+    const failedFinalCall = geminiFailureStage === 'FINAL_RESPONSE_VALIDATION' || (geminiCallCount >= 2 && !geminiFailureStage.startsWith('ADDRESS_') && geminiFailureStage !== 'TIME_VALIDATION');
+    if (geminiFailureStage !== 'TIME_VALIDATION') {
+      steps.push({ node: failedFinalCall ? 'gemini_final_response' : 'gemini_conversation', status: 'error', reason: errorCode, elapsedMs, detail: safeDetail({ callStage: geminiFailureStage, callCount: geminiCallCount, systemPrompt: failedFinalCall ? EXPRESS_BASIC_FINAL_SYSTEM : EXPRESS_BASIC_SYSTEM, requestConfig: { model: chatbotAI.gemini.model, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: chatbotAI.gemini.timeoutMs }, errorCode, error: structuredError }) });
+    }
     if (geminiFailureCode) {
       steps.push({ node: 'gemini_failure', status: 'error', reason: geminiFailureCode, detail: { callStage: geminiFailureStage, callCount: geminiCallCount } });
       session.updatedAt = Date.now();

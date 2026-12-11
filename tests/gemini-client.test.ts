@@ -46,3 +46,18 @@ test('callGemini timeout preserves request configuration and code', async () => 
     chatbotAI.gemini.timeoutMs = originalTimeout;
   }
 });
+
+test('callGemini accepts per-call model and timeout overrides', async () => {
+  const original = geminiState.ai;
+  const configs: Array<Record<string, any>> = [];
+  geminiState.ai = { models: { generateContent: async (request: any) => {
+    configs.push({ model: request.model, ...request.config });
+    return { text: '{"valid":true,"reply":"ok"}', usageMetadata: {} };
+  } } } as any;
+  try {
+    const result = await callGemini('system', {}, {}, { model: 'gemini-3.1-flash-lite', thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: 30_000 });
+    assert.equal(configs[0].model, 'gemini-3.1-flash-lite');
+    assert.equal(configs[0].thinkingConfig.thinkingLevel, ThinkingLevel.MINIMAL);
+    assert.equal((result.detail.requestConfig as any).timeoutMs, 30_000);
+  } finally { geminiState.ai = original; }
+});

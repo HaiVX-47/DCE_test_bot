@@ -68,7 +68,8 @@ export function createCallMonitoringService({ config, onUpdateTokens = null } = 
     emit('error', 'Không thể khôi phục LIVE ZBS: cấu hình gửi thật chưa hợp lệ; đã chuyển sang DRY RUN.');
   }
   const tokenAdmin = createTokenAdmin({ config, onUpdateTokens });
-  const smsMonitor = new SmsServiceMonitor({ config });
+  const smsMonitor = new SmsServiceMonitor({ config, isZbsEnabled: () => zbs.status.enabled, emit });
+  zbs.setDeliveryMonitor(smsMonitor);
   const orchestrator = new CallOrchestrator({ leads, zbs, emit });
   const missed = new MissedCallMonitor({
     hotline: config.hotline, decisionMs: config.missedDecisionMs,
@@ -100,12 +101,16 @@ export function createCallMonitoringService({ config, onUpdateTokens = null } = 
       hotline: config.hotline, ami: ami.status, tunnel: tunnel.status,
       calls: missed.status, zbs: zbs.status, lead: leads.status,
       workflow: orchestrator.status, token: tokens.status,
-      smsGateway: smsMonitor.status, tokenAdmin: tokenAdmin.publicStatus(),
+      smsGateway: smsMonitor.publicStatus, tokenAdmin: tokenAdmin.publicStatus(),
       snapshot: snapshot.status, dchubEnabled: config.dchubEnabled,
       recentPhoneCount: config.recentPhoneCount,
     };
   }
   function getEvents() { return { events: [...events] }; }
+  async function checkZbsStatus() {
+    await smsMonitor.check();
+    return smsMonitor.publicStatus;
+  }
 
   function setZbsEnabled(enabled) {
     if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
@@ -168,5 +173,5 @@ export function createCallMonitoringService({ config, onUpdateTokens = null } = 
       try { await task(); } catch (error) { emit('error', `${name} stop failed: ${error?.message || error}`); }
     }
   }
-  return { start, stop, getStatus, getEvents, getHealth, tokenAdmin, setZbsEnabled };
+  return { start, stop, getStatus, getEvents, getHealth, tokenAdmin, setZbsEnabled, checkZbsStatus };
 }

@@ -20,7 +20,7 @@ const belongsTo = (field: ShippingField, issueField: string): boolean =>
 export function buildGeminiFailureReply(session: ExpressBasicSession): string {
   // Validation migrates legacy quantity fields, so validate an isolated copy.
   const draft = structuredClone(session.draft);
-  const invalid = validateExpressDraft(draft).rejected;
+  const invalid = validateExpressDraft(draft, { validatedDeliveryTime: session.validatedDeliveryTime }).rejected;
   const pending = (session.pendingUpdateIssues || []).filter((issue) =>
     isCompletenessBlockingIssue(issue, draft),
   );

@@ -5,6 +5,7 @@ interface EmbeddedCallMonitoring {
   getStatus(): Record<string, unknown>;
   getEvents(): Record<string, unknown>;
   setZbsEnabled(enabled: boolean): { enabled: boolean };
+  checkZbsStatus(): Promise<Record<string, unknown>>;
   tokenAdmin: {
     publicStatus(): Record<string, unknown>;
     update(req: Request): Promise<Record<string, unknown> & { ok?: boolean }>;
@@ -19,6 +20,14 @@ export function createCallMonitoringRouter(service: EmbeddedCallMonitoring) {
   });
   router.get('/status', (_req, res) => res.json(service.getStatus()));
   router.get('/events', (_req, res) => res.json(service.getEvents()));
+  router.post('/zbs/status/check', async (_req, res) => {
+    try {
+      const status = await service.checkZbsStatus();
+      return res.json({ success: true, status });
+    } catch {
+      return res.status(500).json({ success: false, error: 'ZBS_STATUS_CHECK_FAILED' });
+    }
+  });
   router.post('/zbs/enabled', (req, res, next) => {
     express.json({ limit: '2kb' })(req, res, error => {
       if (!error) return next();

@@ -44,7 +44,7 @@ const normalizedName = (value: string) => value.trim().toLocaleLowerCase('vi-VN'
 
 export function createEmptyDraft(): ExpressBasicDraft { return emptyDraft(); }
 
-export function validateExpressDraft(draft: ExpressFormInput): FormValidationResult {
+export function validateExpressDraft(draft: ExpressFormInput, options: { validatedDeliveryTime?: string } = {}): FormValidationResult {
   // Older in-memory/session payloads predate package quantity. Migrate only
   // absent properties; explicit null remains unresolved and must be validated.
   draft.items = draft.items.map((item) => ({ ...item, quantity: item.quantity === undefined ? 1 : item.quantity }));
@@ -62,7 +62,10 @@ export function validateExpressDraft(draft: ExpressFormInput): FormValidationRes
       return Boolean(state && state.rawAddress.trim() === draft[field].trim() && state.status !== 'RESOLVED' && state.issue);
     })
     .map((state) => state.issue!);
-  const rejected = [...base.rejected, ...addressIssues];
+  const rejected = [
+    ...base.rejected.filter((issue) => !(issue.field === 'deliveryTime' && options.validatedDeliveryTime === draft.deliveryTime)),
+    ...addressIssues,
+  ];
   const seen = new Set<string>();
   const unique = rejected.filter((issue) => {
     const key = `${issue.field}:${issue.code}`;
@@ -152,6 +155,7 @@ export function validateDraftPatch(
   input: unknown,
   source: DraftUpdateSource,
   pendingIssues: FormValidationIssue[] = [],
+  options: { trustedDeliveryTime?: boolean } = {},
 ): Omit<DraftPatchResult, 'versionBefore' | 'versionAfter' | 'hasAcceptedFields'> {
   const draft = structuredClone(current);
   draft.items = draft.items.map((item) => ({ ...item, quantity: item.quantity === undefined ? 1 : item.quantity }));
@@ -187,8 +191,10 @@ export function validateDraftPatch(
     if ('deliveryTime' in input) {
       const value = input.deliveryTime;
       if (typeof value === 'string' && value.trim()) {
-        const check = validateExpressForm({ ...draft, deliveryTime: value }, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
-        const issue = check.rejected.find((item) => item.field === 'deliveryTime');
+        const check = options.trustedDeliveryTime && source === 'CHAT'
+          ? null
+          : validateExpressForm({ ...draft, deliveryTime: value }, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
+        const issue = check?.rejected.find((item) => item.field === 'deliveryTime');
         if (issue) reject('deliveryTime', issue.code, issue.message);
         else {
           const next = value.trim();
@@ -430,7 +436,10 @@ export function validateDraftPatch(
     }
   }
 
-  const baseValidation = validateExpressForm(draft, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
+  const rawBaseValidation = validateExpressForm(draft, undefined, { cargoPolicy: 'EXPRESS_BASIC' });
+  const baseValidation = options.trustedDeliveryTime && source === 'CHAT'
+    ? { ...rawBaseValidation, rejected: rawBaseValidation.rejected.filter((issue) => issue.field !== 'deliveryTime') }
+    : rawBaseValidation;
   const issues = [...baseValidation.rejected, ...rejectedFields];
   const seen = new Set<string>();
   const validation: FormValidationResult = {
@@ -451,10 +460,16 @@ export function updateDraft(
   patch: unknown,
   source: DraftUpdateSource,
   addressUpdates: Partial<Record<'pickup' | 'destination', ExpressAddressResolutionState>> = {},
+  options: { trustedDeliveryTime?: boolean } = {},
 ): DraftPatchResult {
   const versionBefore = session.draftVersion;
-  const result = validateDraftPatch(session.draft, patch, source, session.pendingUpdateIssues || []);
+  const result = validateDraftPatch(session.draft, patch, source, session.pendingUpdateIssues || [], options);
   const draft = result.draft;
+  if (result.acceptedFields.includes('deliveryTime')) {
+    session.validatedDeliveryTime = draft.deliveryTime;
+  } else if (session.validatedDeliveryTime !== draft.deliveryTime) {
+    session.validatedDeliveryTime = undefined;
+  }
   const changedFields = [...result.changedFields];
   for (const field of ['pickup', 'destination'] as const) {
     const update = addressUpdates[field];
@@ -465,7 +480,7 @@ export function updateDraft(
       changedFields.push(`addressResolution.${field}`);
     }
   }
-  const baseValidation = validateExpressDraft(draft);
+  const baseValidation = validateExpressDraft(draft, { validatedDeliveryTime: session.validatedDeliveryTime });
   const allIssues = [...baseValidation.rejected, ...result.rejectedFields];
   const addressIssues = (['pickup', 'destination'] as const)
     .map((field) => draft.addressResolution?.[field])

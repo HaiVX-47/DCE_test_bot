@@ -4,6 +4,7 @@ import { Readable } from 'node:stream';
 import { createTokenAdmin } from '../src/admin/token-admin.js';
 import { SmsServiceMonitor } from '../src/sms-service-monitor.js';
 import { makeConfig } from '../src/config.js';
+import { SMS_SERVICE_CHECK_INTERVAL_MS } from '../src/sms-service-monitor.js';
 
 const config = makeConfig({
   ZBS_TOKEN_MODE: 'sms_service',
@@ -11,7 +12,8 @@ const config = makeConfig({
   SMS_SERVICE_ADMIN_CLIENT_KEY: 'demo-admin-api-key',
   SMS_SERVICE_CLIENT_KEY: 'demo-send-key',
   SMS_SERVICE_ZALO_OA: '2840467027793020679',
-  SMS_SERVICE_CHECK_INTERVAL_HOURS: '4',
+  ZBS_TEMPLATE_ID: '209639',
+  ZBS_SEND_ENABLED: 'true',
 });
 const tokens = { access_token: 'demo-access-token-very-long', refresh_token: 'demo-refresh-token-very-long' };
 function req(body, { origin } = {}) {
@@ -67,7 +69,7 @@ test('merged deployment routes manual token updates through the shared Test Bot 
   assert.equal(sharedCalls, 1);
 });
 
-test('SMS Service 4h check is safe and never sends a template or reads/refreshes tokens', async () => {
+test('ZBS status check is safe and never sends a template or reads/refreshes tokens', async () => {
   let count = 0;
   const monitor = new SmsServiceMonitor({ config, fetchImpl: async(url, options) => {
     count++;
@@ -79,8 +81,11 @@ test('SMS Service 4h check is safe and never sends a template or reads/refreshes
     assert.equal(options.headers.access_token, undefined);
     return { ok: false, status: 400, json: async () => ({ error: { message: 'must provide template code or content' } }) };
   } });
-  assert.equal(await monitor.check(), true);
+  const status = await monitor.check();
   assert.equal(count, 1);
-  assert.equal(monitor.status.intervalHours, 4);
-  assert.equal(monitor.status.kind, 'gateway-check-only');
+  assert.equal(status.connected, true);
+  assert.equal(status.state, 'UNVERIFIED');
+  assert.equal(status.intervalMs, SMS_SERVICE_CHECK_INTERVAL_MS);
+  assert.equal(status.intervalMs, 600_000);
+  assert.equal(status.kind, 'zbs-health');
 });

@@ -8,7 +8,7 @@ Giao diện có form cập nhật OA ID, Access Token và Refresh Token thông q
 
 ## Hai file cấu hình duy nhất
 
-1. `.env` — **thông số vận hành**, không chứa mật khẩu: `PBX_RESTART_ON_UP=false` (mặc định an toàn), `PBX_ALLOW_ACTIVE_CHANNELS=false`, PBX SSH host/port, HTTP port, bật/tắt AutoLead và ZBS, URL SMS Service, chu kỳ kiểm tra kết nối 4 giờ và `TOKEN_ADMIN_ENABLED`.
+1. `.env` — **thông số vận hành**, không chứa mật khẩu: `PBX_RESTART_ON_UP=false` (mặc định an toàn), `PBX_ALLOW_ACTIVE_CHANNELS=false`, PBX SSH host/port, HTTP port, bật/tắt AutoLead và ZBS, URL SMS Service và `TOKEN_ADMIN_ENABLED`. ZBS Status tự kiểm tra SMS Service mỗi 10 phút.
 2. `runtime/service.env` — **bí mật + cấu hình tin ZBS**: `AMI_SECRET`, `PORTAL_COOKIE_TOKEN`, `SMS_SERVICE_CLIENT_KEY`, `SMS_SERVICE_ADMIN_CLIENT_KEY`, `SMS_SERVICE_ZALO_OA`, `ZBS_TEMPLATE_ID=209639`, `ZBS_TEMPLATE_DATA_JSON`.
 
 Tham khảo `.env.example` và `runtime/service.env.example`. Khóa SSH nằm riêng tại `secrets/ssh/id_asterisk` (không phải file env). Hai file env thực tế và khóa SSH đều được gitignore. Mẫu trong ZIP có **placeholder**, không chứa khóa production hay token thật. KHÔNG push file thật lên Git.
@@ -43,7 +43,7 @@ API nội bộ: `POST /api/admin/zalo/token`. Chỉ sử dụng trong mạng n�
 
 ## Quan trọng: refresh mỗi 4 giờ KHÔNG được triển khai bên trong Call Monitoring
 
-**Không có API đọc Refresh Token production** và `add_token` chỉ ghi token. Do đó Call Monitoring không thể tự lấy token mới từ MongoDB để refresh an toàn. Cố tình refresh từ một bản sao cũ sẽ gây xung đột rotating refresh token. Phần kiểm tra **mỗi 4 giờ** trong Call Monitoring chỉ xác nhận đường dẫn `/messages` + client key bằng request thiếu template (không gửi tin); **không kiểm tra tuổi token và không thực hiện OAuth refresh**.
+**Không có API đọc Refresh Token production** và `add_token` chỉ ghi token. Do đó Call Monitoring không thể tự lấy token mới từ MongoDB để refresh an toàn. Cố tình refresh từ một bản sao cũ sẽ gây xung đột rotating refresh token. Phần kiểm tra kết nối SMS Service **mỗi 10 phút** chỉ xác nhận đường dẫn `/messages` + client key bằng request thiếu template (không gửi tin); **không kiểm tra tuổi token và không thực hiện OAuth refresh**. Trạng thái `ONLINE` chỉ được đưa ra khi có lần gửi ZBS thực tế thành công còn mới và lần kiểm tra kết nối gần đây; chỉ HTTP 200 từ SMS Service không đủ.
 
 SMS Service có cơ chế refresh khi Zalo trả lỗi `-124` và scheduler refresh theo lịch. Trong source được cung cấp, scheduler là `0 0 * * *` với `env: 'prod dev'`, trong khi phản hồi production có `env: 'pro'`; cần kiểm tra thực tế. File `patches/SMS_Service_4H_Refresh_OPTIONAL.patch` cũng được cung cấp riêng: kiểm tra mỗi 4h trên SMS Service, chỉ refresh khi token đã >=20h, bổ sung `pro` và bỏ log token. **Patch này chỉ là bản đề xuất cho người quản trị SMS Service, chưa chạy trên production.** Cần kiểm tra số instance và chống race trước khi triển khai. Không chạy patch đó từ `bash deploy.sh`.
 

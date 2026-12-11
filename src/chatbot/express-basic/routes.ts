@@ -43,6 +43,7 @@ expressBasicRouter.post('/api/express-basic/session/reset', async (req, res) => 
 });
 
 expressBasicRouter.post('/api/express-basic/playground', async (req, res) => {
+  const receivedAt = Date.now();
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'no-referrer');
@@ -91,7 +92,7 @@ expressBasicRouter.post('/api/express-basic/playground', async (req, res) => {
         console.info(`[EXPRESS_BASIC_WEB_PAUSED_SKIP] experiment=${experimentId} reason=${working.pauseReason}`);
         return pausedResult;
       }
-      const processed = await processExpressBasic(working, value.message as string);
+      const processed = await processExpressBasic(working, value.message as string, undefined, { receivedAt });
       if (processed.geminiFailureCode) {
         working.history.push({ role: 'user', content: value.message as string });
         if (working.history.length > 40) working.history.splice(0, working.history.length - 40);

@@ -79,6 +79,8 @@ export interface ExpressBasicSession {
   history: Array<{ role: 'user' | 'model'; content: string }>;
   quoteHistory: QuoteRecord[];
   pendingUpdateIssues: FormValidationIssue[];
+  /** Exact deliveryTime value accepted by the Express Basic time validator or the linked Form path. */
+  validatedDeliveryTime?: string;
   quoteDelivery: Record<string, QuoteDeliveryStatus>;
   /** One-time Ops notification for this shipping request. */
   opsNotification?: ExpressBasicOpsNotificationState;

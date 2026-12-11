@@ -4,22 +4,23 @@ import { chatbotAI } from '../../config/chatbot-ai';
 import { ChainError, errorDetail } from '../chains/trace';
 export { Type, ThinkingLevel };
 export type GeminiThinkingLevel = (typeof ThinkingLevel)[keyof typeof ThinkingLevel];
-export interface ModelCallOptions { thinkingLevel?: GeminiThinkingLevel }
+export interface ModelCallOptions { thinkingLevel?: GeminiThinkingLevel; model?: string; timeoutMs?: number }
 export type ModelCall = (system: string, input: unknown, schema: any, options?: GeminiThinkingLevel | ModelCallOptions) => Promise<{ value: any; detail: Record<string, unknown> }>;
 export const callGemini: ModelCall = async (system, input, schema, options) => {
   // The positional level remains accepted for callers compiled against the older signature.
   const thinkingLevel = typeof options === 'string'
     ? options as GeminiThinkingLevel
     : options?.thinkingLevel ?? ThinkingLevel.LOW;
+  const model = typeof options === 'string' ? chatbotAI.gemini.model : options?.model ?? chatbotAI.gemini.model;
+  const timeoutMs = typeof options === 'string' ? chatbotAI.gemini.timeoutMs : options?.timeoutMs ?? chatbotAI.gemini.timeoutMs;
   const contents = JSON.stringify(input);
-  const timeoutMs = chatbotAI.gemini.timeoutMs;
-  const requestConfig = { model: chatbotAI.gemini.model, thinkingLevel, timeoutMs, temperature: 0.1, responseMimeType: 'application/json' };
+  const requestConfig = { model, thinkingLevel, timeoutMs, temperature: 0.1, responseMimeType: 'application/json' };
   const detail: Record<string, unknown> = { ...requestConfig, systemPrompt: system, input: contents, requestConfig };
   if (!geminiState.ai) throw new ChainError('GEMINI_NO_CLIENT', detail);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const work = geminiState.ai.models.generateContent({ model: chatbotAI.gemini.model, contents, config: { systemInstruction: system, temperature: 0.1, thinkingConfig: { thinkingLevel }, abortSignal: controller.signal, responseMimeType: 'application/json', responseSchema: schema } });
+    const work = geminiState.ai.models.generateContent({ model, contents, config: { systemInstruction: system, temperature: 0.1, thinkingConfig: { thinkingLevel }, abortSignal: controller.signal, responseMimeType: 'application/json', responseSchema: schema } });
     const result = await Promise.race([work, new Promise<never>((_, reject) => { timer = setTimeout(() => { reject(new ChainError('GEMINI_TIMEOUT', detail)); controller.abort(); }, timeoutMs); })]);
     detail.rawOutput = result.text;
     detail.metadata = result.usageMetadata;

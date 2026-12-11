@@ -16,6 +16,7 @@ export interface InboundTestMessage {
   aliases: string[];
   text: string;
   messageId: string;
+  receivedAt?: number;
 }
 
 const testLocks = new Map<string, Promise<void>>();
@@ -46,6 +47,7 @@ export async function routeTestMessage(
   input: InboundTestMessage,
   dependencies: { processExpressBasic?: typeof processExpressBasic; sendTestScopedReply?: typeof sendTestScopedReply } = {},
 ): Promise<boolean> {
+  const receivedAt = input.receivedAt ?? Date.now();
   const command = input.text.trim().toLowerCase();
   const current = findTestSession(input.oaId, input.aliases);
 
@@ -137,7 +139,7 @@ export async function routeTestMessage(
         }
         const working = structuredClone(expressSession);
         const result = await (dependencies.processExpressBasic || processExpressBasic)(working, input.text, undefined, {
-          channel: 'ZALO', deferTokenRegistry: true, shouldContinue: canContinue,
+          channel: 'ZALO', deferTokenRegistry: true, shouldContinue: canContinue, receivedAt,
         });
         aiTrace = result.aiTrace;
         // Ops notification is a real external side effect; keep its dedupe

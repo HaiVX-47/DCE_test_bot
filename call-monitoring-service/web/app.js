@@ -6,8 +6,26 @@ function apiFetch(url, options = {}) {
 const $ = id => document.getElementById(id);
 let tokenUpdating = false;
 let zbsUpdating = false;
+let zbsCheckRunning = false;
 let zbsEnabled = null;
 let zbsStateGeneration = 0;
+const zbsHealthLabels = {
+  ONLINE: 'Đang hoạt động',
+  UNVERIFIED: 'Chưa xác minh',
+  ERROR: 'Có lỗi',
+  DISABLED: 'Đã tắt',
+  CHECKING: 'Đang kiểm tra',
+};
+function renderZbsHealth(health = {}) {
+  const state = Object.hasOwn(zbsHealthLabels, health.state) ? health.state : 'UNVERIFIED';
+  $('zbsHealthState').textContent = zbsHealthLabels[state];
+  $('zbsHealthDot').className = `status-indicator ${state.toLowerCase()}`;
+  $('zbsCheckedAt').textContent = fmt(health.lastCheckedAt);
+  $('zbsNextCheckAt').textContent = fmt(health.nextCheckAt);
+  $('zbsLastSuccessAt').textContent = fmt(health.lastSuccessfulDeliveryAt);
+  $('zbsHealthReason').textContent = health.lastSystemError || health.lastDeliveryFailure || health.lastResult || '—';
+  $('zbsCheckNow').disabled = zbsCheckRunning;
+}
 function renderZbsState(enabled) {
   zbsEnabled = typeof enabled === 'boolean' ? enabled : null;
   $('mode').textContent = enabled === true ? 'LIVE' : enabled === false ? 'DRY RUN' : '—';
@@ -77,6 +95,7 @@ async function refresh() {
     $('adminLastUpdate').textContent = adm.lastUpdatedAt ? fmt(adm.lastUpdatedAt) : 'Chưa cập nhật qua giao diện';
     const sms = s.smsGateway || {};
     $('gatewayStatus').textContent = `${sms.lastResult || 'Chưa kiểm tra'}; lần kiểm tra: ${fmt(sms.lastCheckedAt)}`;
+    renderZbsHealth(sms);
     const list = $('events'); list.replaceChildren();
     $('eventCount').textContent = String(evts.length);
     const visibleEvents = evts.slice(-100).reverse();
@@ -142,6 +161,30 @@ $('zbsToggle').addEventListener('click', async () => {
     zbsUpdating = false;
     zbsStateGeneration++;
     $('zbsToggle').disabled = true;
+    await refresh();
+  }
+});
+
+$('zbsCheckNow').addEventListener('click', async () => {
+  if (zbsCheckRunning) return;
+  zbsCheckRunning = true;
+  renderZbsHealth({ state: 'CHECKING' });
+  try {
+    const response = await apiFetch('/call-monitoring/api/zbs/status/check', {
+      method: 'POST', cache: 'no-store',
+    });
+    const result = await response.json();
+    if (!response.ok || !result.success || !result.status) {
+      throw new Error(result.error || `HTTP ${response.status}`);
+    }
+    renderZbsHealth(result.status);
+  } catch (error) {
+    $('zbsHealthState').textContent = 'Không kiểm tra được';
+    $('zbsHealthDot').className = 'status-indicator error';
+    $('zbsHealthReason').textContent = error.message;
+  } finally {
+    zbsCheckRunning = false;
+    $('zbsCheckNow').disabled = false;
     await refresh();
   }
 });

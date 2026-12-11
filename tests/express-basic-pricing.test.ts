@@ -15,6 +15,7 @@ import type { ModelCall } from '../src/chatbot/services/gemini-client';
 import { formsRouter } from '../src/modules/forms/routes';
 import { deliverFormQuoteLocked } from '../src/chatbot/express-basic/delivery';
 import { zaloUserSessions } from '../src/chatbot/conversation/state';
+import { GEMINI_TIME_VALIDATOR_SYSTEM } from '../src/chatbot/express-basic/time-validator';
 
 const fullDraft = (weights: Array<{ weight: number | null; weightUnit: 'kg' | 'g'; quantity?: number; dimensions?: { length: number; width: number; height: number } | null }>) => ({
   pickup: '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội',
@@ -92,7 +93,8 @@ test('ADD of another cargo item preserves the existing item and automatically re
   assert.equal(first.quote?.quoteVersion, 1);
   const startingVersion = session.draftVersion;
   let modelCallCount = 0;
-  const call: ModelCall = async (_system, input) => {
+  const call: ModelCall = async (system, input) => {
+    if (system === GEMINI_TIME_VALIDATOR_SYSTEM) { modelCallCount += 1; return { value: { valid: true, reply: 'Thời gian hợp lệ.' }, detail: { model: 'mock-gemini' } }; }
     if (modelCallCount++ === 0) {
       return { value: analysis('PROVIDE_INFO', '', { pickup: null, destination: null, items: [{ operationId: 'add-clothes', operation: 'ADD', id: null, name: 'Quần áo', quantity: 1, weight: 10, weightUnit: 'kg', dimensions: null }], deliveryTime: null, senderName: null, senderPhone: null, receiverName: null, receiverPhone: null, notes: null }), detail: { model: 'mock-gemini' } };
     }
@@ -162,7 +164,8 @@ test('six-turn item operation regression batches mixed changes and answers total
   for (let index = 0; index < turns.length; index++) {
     const turnIndex = index;
     let modelCallCount = 0;
-    const call: ModelCall = async (_system, input) => {
+    const call: ModelCall = async (system, input) => {
+      if (system === GEMINI_TIME_VALIDATOR_SYSTEM) { modelCallCount += 1; return { value: { valid: true, reply: 'Thời gian hợp lệ.' }, detail: { model: 'mock-gemini' } }; }
       if (modelCallCount++ > 0) return { value: { reply: 'Thông tin đã được xử lý.' }, detail: { model: 'mock-gemini' } };
       if (turnIndex === 5) return { value: analysis('INQUIRY', 'Tổng khối lượng hiện tại là 9 kg.'), detail: { model: 'mock-gemini' } };
       const items = operations[turnIndex].map((operation, opIndex) => {
@@ -250,7 +253,8 @@ test('INQUIRY receives no stale quote after a failed change and Gemini gets curr
   maybeGenerateQuote(session, { source: 'CHAT' });
   rememberPendingUpdateIssues(session, [{ field: 'items[cargo-1].weight', code: 'INVALID_REQUESTED_UPDATE', message: 'Cân nặng thay đổi chưa được áp dụng.' }]);
   let inputSeen: any;
-  const call: ModelCall = async (_system, input) => {
+  const call: ModelCall = async (system, input) => {
+    if (system === GEMINI_TIME_VALIDATOR_SYSTEM) return { value: { valid: true, reply: 'Thời gian hợp lệ.' }, detail: {} };
     inputSeen = input;
     return { value: analysis('INQUIRY', 'Đơn đang thiếu cân nặng hợp lệ.'), detail: {} };
   };
@@ -508,8 +512,9 @@ test('unified conversation updates a complete draft and calls final response aft
   const fields = fullDraft([{ weight: 1, weightUnit: 'kg' }]);
   let calls = 0;
   let modelCallCount = 0;
-  const call: ModelCall = async (_system, input) => {
+  const call: ModelCall = async (system, input) => {
     calls++;
+    if (system === GEMINI_TIME_VALIDATOR_SYSTEM) { modelCallCount += 1; return { value: { valid: true, reply: 'Thời gian hợp lệ.' }, detail: {} }; }
     if (modelCallCount++ === 0) return { value: analysis('PROVIDE_INFO', '', { pickup: fields.pickup, destination: fields.destination, deliveryTime: fields.deliveryTime, items: fields.items.map((cargo, index) => ({ operationId: `add-${index}`, operation: 'ADD', id: null, name: cargo.name, quantity: 1, weight: cargo.weight, weightUnit: cargo.weightUnit, dimensions: cargo.dimensions })), senderName: null, senderPhone: null, receiverName: null, receiverPhone: null, notes: null }), detail: {} };
     return { value: { reply: 'Đã ghi nhận và báo giá dự kiến.' }, detail: {} };
   };
@@ -517,7 +522,7 @@ test('unified conversation updates a complete draft and calls final response aft
   assert.equal(response.validation?.status, 'VALID');
   assert.equal(response.quoteVersion, 1);
   assert.equal(response.quote?.status, 'SUCCESS');
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   assert.equal(session.quoteHistory.length, 1);
   assert.ok(response.quote?.reply);
   assert.ok(response.reply.startsWith(`${response.quote!.reply}\n\n`));

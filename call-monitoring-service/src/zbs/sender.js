@@ -99,6 +99,7 @@ export class ZbsSender {
       fetchImpl,
       tokenManager
     });
+    this.deliveryMonitor = null;
 
     this.status = {
       enabled: Boolean(config.zbsEnabled),
@@ -117,6 +118,15 @@ export class ZbsSender {
     this.status.enabled = enabled;
     this.emit('system', enabled ? 'ZBS sending enabled: LIVE' : 'ZBS sending disabled: DRY RUN');
     return this.status.enabled;
+  }
+
+  setDeliveryMonitor(monitor) { this.deliveryMonitor = monitor; }
+
+  async sendMissed(call) {
+    const result = await this.#sendMissed(call);
+    try { this.deliveryMonitor?.recordDelivery(result); }
+    catch { this.emit('error', 'ZBS delivery telemetry update failed; send result is unchanged.'); }
+    return result;
   }
 
   #dryRun(call, key) {
@@ -231,7 +241,12 @@ export class ZbsSender {
         `${this.status.lastResult} call=${call.uniqueid}`
       );
 
-      return { status: 'uncertain', key };
+      return {
+        status: 'uncertain', key, error: response.status,
+        systemError: response.status === 401 || response.status === 403 || response.status >= 500,
+        errorScope: 'SMS_SERVICE',
+        reason: `SMS Service chưa xác nhận gửi (HTTP ${response.status}).`,
+      };
 
     } catch (error) {
       this.ledger.mark(key, 'uncertain', {
@@ -248,11 +263,15 @@ export class ZbsSender {
         `${this.status.lastResult} call=${call.uniqueid}`
       );
 
-      return { status: 'uncertain', key };
+      return {
+        status: 'uncertain', key, error: error?.name || 'NETWORK_ERROR', systemError: true,
+        errorScope: 'SMS_SERVICE',
+        reason: `Không nhận được kết quả từ SMS Service (${error?.name || 'network error'}).`,
+      };
     }
   }
 
-  async sendMissed(call) {
+  async #sendMissed(call) {
     const key = trackingIdFor(
       call.zbsKey || call.uniqueid,
       call.phone
@@ -277,7 +296,7 @@ export class ZbsSender {
 
       this.emit('error', this.status.lastResult);
 
-      return { status: 'config-error', key };
+      return { status: 'config-error', key, systemError: true, errorScope: 'CONFIGURATION', reason: 'Cấu hình ZBS chưa hợp lệ.' };
     }
 
     // Tạo dữ liệu theo template.
@@ -291,7 +310,7 @@ export class ZbsSender {
 
       this.emit('error', error.message);
 
-      return { status: 'config-error', key };
+      return { status: 'config-error', key, systemError: true, errorScope: 'CONFIGURATION', reason: 'Không thể tạo dữ liệu template ZBS từ cấu hình.' };
     }
 
     // Gửi thông qua SMS Service.
@@ -320,7 +339,7 @@ export class ZbsSender {
 
       this.emit('error', this.status.lastResult);
 
-      return { status: 'token-error', key };
+      return { status: 'token-error', key, systemError: true, errorScope: 'ZALO_AUTH', reason: 'Không lấy được token ZBS.' };
     }
 
     // A token lookup may have awaited; never reserve a send after the runtime
@@ -404,7 +423,7 @@ export class ZbsSender {
             this.ledger.mark(key, 'rejected', { apiError: 429, reason: 'zbs-disabled-during-retry-wait' });
             this.status.failed++;
             this.status.lastResult = 'ZBS đã tắt trong lúc chờ; không retry.';
-            return { status: 'rejected', key, error: 429 };
+            return { status: 'rejected', key, error: 429, systemError: true, errorScope: 'ZBS_DELIVERY', reason: 'Zalo từ chối do giới hạn gửi (HTTP 429).' };
           }
           continue;
         }
@@ -429,7 +448,10 @@ export class ZbsSender {
             return {
               status: 'rejected',
               key,
-              error: 429
+              error: 429,
+              systemError: true,
+              errorScope: 'ZBS_DELIVERY',
+              reason: 'Zalo từ chối do giới hạn gửi (HTTP 429).',
             };
           }
 
@@ -502,7 +524,12 @@ export class ZbsSender {
           return {
             status: 'rejected',
             key,
-            error: code
+            error: code,
+            systemError: tokenError || response.status === 429 || response.status === 401 || response.status === 403 || response.status >= 500,
+            errorScope: tokenError ? 'ZALO_AUTH' : 'ZBS_DELIVERY',
+            reason: tokenError
+              ? 'Zalo từ chối xác thực token.'
+              : `Zalo từ chối yêu cầu gửi (HTTP ${response.status}, mã ${String(code).slice(0, 40)}).`,
           };
         }
 
@@ -542,7 +569,11 @@ export class ZbsSender {
 
       this.emit('error', this.status.lastResult);
 
-      return { status: 'uncertain', key };
+      return {
+        status: 'uncertain', key, error: error?.name || 'NETWORK_ERROR',
+        systemError: true, errorScope: 'ZBS_DELIVERY',
+        reason: `Không xác định được kết quả gửi ZBS (${error?.name || 'network error'}).`,
+      };
     }
   }
 }

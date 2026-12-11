@@ -6,6 +6,7 @@ import { buildOpsNotificationMessage, sendExpressBasicOpsNotification } from '..
 import { createEmptyDraft } from '../src/chatbot/express-basic/draft';
 import type { ExpressBasicSession } from '../src/chatbot/express-basic/types';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
+import { GEMINI_TIME_VALIDATOR_SYSTEM } from '../src/chatbot/express-basic/time-validator';
 import type { ExpressBasicAnalysis } from '../src/chatbot/express-basic/types';
 import type { ModelCall } from '../src/chatbot/services/gemini-client';
 import { pricingState } from '../src/modules/pricing/state';
@@ -184,7 +185,8 @@ test('Express Basic sends Ops notice only on the incomplete-to-complete transiti
       reply: 'Em đã nhận thông tin.',
     };
     let calls = 0;
-    const modelCall: ModelCall = async () => {
+    const modelCall: ModelCall = async (system) => {
+      if (system === GEMINI_TIME_VALIDATOR_SYSTEM) return { value: { valid: true, reply: 'Thời gian hợp lệ.' }, detail: {} };
       calls++;
       return { value: calls === 1 ? analysis : { reply: 'Em đã cập nhật.' }, detail: {} };
     };

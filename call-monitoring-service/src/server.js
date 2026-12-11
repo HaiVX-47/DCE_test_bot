@@ -132,14 +132,14 @@ const zbs = new ZbsSender({
   emit,
   tokenManager: tokens
 });
+const smsMonitor = new SmsServiceMonitor({ config, isZbsEnabled: () => zbs.status.enabled, emit });
+zbs.setDeliveryMonitor(smsMonitor);
 
 // ==================================================
 // SERVICES
 // ==================================================
 
 const tokenAdmin = createTokenAdmin({ config });
-
-const smsMonitor = new SmsServiceMonitor({ config });
 
 const orchestrator = new CallOrchestrator({
   leads,
@@ -267,12 +267,18 @@ const server = http.createServer((req, res) => {
       lead: leads.status,
       workflow: orchestrator.status,
       token: tokens.status,
-      smsGateway: smsMonitor.status,
+      smsGateway: smsMonitor.publicStatus,
       tokenAdmin: tokenAdmin.publicStatus(),
       snapshot: snapshot.status,
       dchubEnabled: config.dchubEnabled,
       recentPhoneCount: config.recentPhoneCount
     });
+  }
+
+  if (req.method === 'POST' && path === '/api/zbs/status/check') {
+    void smsMonitor.check().then(status => sendJSON(res, { success: true, status }))
+      .catch(() => sendJSON(res, { success: false, error: 'ZBS_STATUS_CHECK_FAILED' }, 500));
+    return;
   }
 
   if (req.method === 'GET' && path === '/api/events') {

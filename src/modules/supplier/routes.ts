@@ -2,10 +2,21 @@ import express, { Request, Response } from 'express';
 import { Router } from 'express';
 import { notifyDceOps } from './service';
 import { generateTrackingCode } from '../../chatbot/extraction/express';
-import { DCE_OPS_PHONE, supplierState } from './state';
+import { supplierState } from './state';
 import { databaseState } from '../../database/connection';
+import { registerOpsAccount } from './ops-registration';
 
 export const router = Router();
+
+router.post('/api/ops/register', async (req: Request, res: Response) => {
+  try {
+    const result = await registerOpsAccount(req.body || {}, { database: databaseState, supplier: supplierState });
+    return res.status(result.status).json(result.body);
+  } catch (err: any) {
+    console.error('[API /api/ops/register] DB save error:', err?.message || err);
+    return res.status(500).json({ error: 'Không lưu được tài khoản Ops vào PostgreSQL.' });
+  }
+});
 
 router.post('/api/orders/notify-ops', async (req: Request, res: Response) => {
   try {
@@ -169,8 +180,8 @@ router.post('/api/ops/bind', async (req: Request, res: Response) => {
   }
   return res.json({
     success: true,
-    opsPhone: DCE_OPS_PHONE,
+    opsPhone: supplierState.dceOpsPhone,
     opsUserId: supplierState.dceOpsUserId,
-    message: `Đã liên kết Zalo user_id ${supplierState.dceOpsUserId} cho DCE Ops (${DCE_OPS_PHONE}) thành công.`,
+    message: `Đã liên kết Zalo user_id ${supplierState.dceOpsUserId} cho DCE Ops (${supplierState.dceOpsPhone}) thành công.`,
   });
 });

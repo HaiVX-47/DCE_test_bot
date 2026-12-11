@@ -97,7 +97,6 @@ export function makeConfig(env = process.env, { validateLiveZbs = true } = {}) {
     smsServiceAdminClientKey: String(env.SMS_SERVICE_ADMIN_CLIENT_KEY || '').trim(),
     smsServiceAdminTimeoutMs: positiveInt('SMS_SERVICE_ADMIN_TIMEOUT_MS', 15000, 1000, 60000),
     tokenAdminEnabled: enabled('TOKEN_ADMIN_ENABLED', false),
-    smsServiceCheckIntervalHours: positiveInt('SMS_SERVICE_CHECK_INTERVAL_HOURS', 4, 1, 24),
     zbsTokenCheckMinutes: positiveInt('ZBS_TOKEN_CHECK_MINUTES', 30, 1, 1440),
     zbsRefreshAfterHours: positiveInt('ZBS_REFRESH_AFTER_HOURS', 18, 1, 24),
     zbsTokenCacheFile: String(env.ZBS_TOKEN_CACHE_FILE || 'data/zbs-tokens.json'),

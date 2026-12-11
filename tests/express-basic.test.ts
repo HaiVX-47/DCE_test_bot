@@ -11,6 +11,7 @@ import { clearExpressBasicSessionsForTests, getOrCreateSession } from '../src/ch
 import { getCurrentValidation, maybeGenerateQuote } from '../src/chatbot/express-basic/pricing/service';
 import { ChainError } from '../src/chatbot/chains/trace';
 import { resolveExpressBasicAddress } from '../src/chatbot/express-basic/info/address';
+import { GEMINI_TIME_VALIDATOR_SYSTEM } from '../src/chatbot/express-basic/time-validator';
 
 const baseAnalysis = (overrides: Partial<ExpressBasicAnalysis> = {}): ExpressBasicAnalysis => ({
   fields: { pickup: null, destination: null, items: null, deliveryTime: null, senderName: null, senderPhone: null, receiverName: null, receiverPhone: null, notes: null },
@@ -22,6 +23,11 @@ const modelCall = (first: unknown, final: unknown = { reply: 'Em đã xử lý t
   let count = 0;
   return async (system, input, schema, level) => {
     calls?.push({ system, input: input as any, schema, level });
+    if (system === GEMINI_TIME_VALIDATOR_SYSTEM) {
+      count += 1;
+      const value = { valid: true, reply: 'Thời gian hợp lệ.' };
+      return { value, detail: { rawOutput: JSON.stringify(value), metadata: { thoughtsTokenCount: 1, promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 8 } } };
+    }
     const value = count++ === 0 ? first : final;
     return { value, detail: { rawOutput: JSON.stringify(value), metadata: { thoughtsTokenCount: 2, promptTokenCount: 20, candidatesTokenCount: 5, totalTokenCount: 27 } } };
   };
@@ -270,11 +276,12 @@ test('combined question and shipping update is validated, repriced once, and get
   const calls: Array<{ system: string; input: any; schema: unknown; level: unknown }> = [];
   const extraction = baseAnalysis({ fields: { ...baseAnalysis().fields, ...fullShipping, items: [item('Hoa quả', 5)] }, requestQuote: true, reply: 'Khách hỏi thêm về giá.' });
   const result = await processExpressBasic(current, 'Gửi 5kg hoa quả từ Hà Nội đi Hải Phòng, chiều mai. Có tính giá được không?', modelCall(extraction, { reply: 'Dạ, em đã ghi nhận tuyến và đang có phương án giá dự kiến. Anh/chị cho em xin tên và số điện thoại người gửi, người nhận nhé.' }, calls));
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.equal(calls[0].system, EXPRESS_BASIC_SYSTEM);
-  assert.equal(calls[1].system, EXPRESS_BASIC_FINAL_SYSTEM);
-  assert.deepEqual(calls[1].schema, EXPRESS_BASIC_FINAL_SCHEMA);
-  assert.equal(calls[1].level, ThinkingLevel.MINIMAL);
+  assert.equal(calls[1].system, GEMINI_TIME_VALIDATOR_SYSTEM);
+  assert.equal(calls[2].system, EXPRESS_BASIC_FINAL_SYSTEM);
+  assert.deepEqual(calls[2].schema, EXPRESS_BASIC_FINAL_SCHEMA);
+  assert.equal(calls[2].level, ThinkingLevel.MINIMAL);
   assert.equal(result.draft.pickup, fullShipping.pickup);
   assert.equal(result.draft.destination, fullShipping.destination);
   assert.equal(result.draft.items[0].weight, 5);
@@ -282,9 +289,9 @@ test('combined question and shipping update is validated, repriced once, and get
   assert.equal(result.quote?.status, 'SUCCESS');
   assert.equal(current.quoteHistory.length, 1);
   assert.match(result.reply, /tên và số điện thoại/u);
-  assert.equal((calls[1].input as any).shippingComplete, true);
-  assert.deepEqual((calls[1].input as any).missingContactFields, ['senderName', 'senderPhone', 'receiverName', 'receiverPhone']);
-  assert.equal((calls[1].input as any).quoteUpdated, true);
+  assert.equal((calls[2].input as any).shippingComplete, true);
+  assert.deepEqual((calls[2].input as any).missingContactFields, ['senderName', 'senderPhone', 'receiverName', 'receiverPhone']);
+  assert.equal((calls[2].input as any).quoteUpdated, true);
   assert.ok(result.aiTrace?.steps.some((step) => step.node === 'pricing' && step.reason === 'QUOTE_VERSION_UPDATED'));
   clearExpressBasicSessionsForTests();
 });

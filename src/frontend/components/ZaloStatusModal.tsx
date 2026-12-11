@@ -93,6 +93,9 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
   const [routingRoleInput, setRoutingRoleInput] = useState<'ops' | 'supplier'>('ops');
   const [routingPhoneInput, setRoutingPhoneInput] = useState('');
   const [routingNameInput, setRoutingNameInput] = useState('');
+  const [showAddOps, setShowAddOps] = useState(false);
+  const [opsRegistrationPhone, setOpsRegistrationPhone] = useState('');
+  const [opsRegistrationUserId, setOpsRegistrationUserId] = useState('');
   const [bankIdInput, setBankIdInput] = useState('MB');
   const [accountNoInput, setAccountNoInput] = useState('0934691766');
   const [accountNameInput, setAccountNameInput] = useState('DI CHUNG EXPRESS');
@@ -222,6 +225,49 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
       setActionMessage({ text: `Đã lưu số ${phone} cho vai trò ${routingRoleInput === 'ops' ? 'Ops' : 'Supplier'}. Số này cần nhắn #ops hoặc #supplier trên OA để liên kết Zalo.`, isError: false });
     } catch (err: any) {
       setActionMessage({ text: err?.message || 'Không thể thêm đầu mối.', isError: true });
+    } finally {
+      setIsSavingRouting(false);
+    }
+  };
+
+  const handleRegisterOps = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const phone = opsRegistrationPhone.replace(/[\s.-]/g, '');
+    const userId = opsRegistrationUserId.trim();
+    if (!/^(?:0\d{9}|\+?84\d{9})$/.test(phone)) {
+      setActionMessage({ text: 'Số điện thoại Ops chưa đúng định dạng Việt Nam.', isError: true });
+      return;
+    }
+    if (!/^\d+$/.test(userId)) {
+      setActionMessage({ text: 'Zalo User ID phải là chuỗi chỉ gồm chữ số.', isError: true });
+      return;
+    }
+
+    setIsSavingRouting(true);
+    setActionMessage(null);
+    try {
+      const save = (confirmReplacement: boolean) => fetch('/api/ops/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone, userId, confirmReplacement }),
+      });
+      let res = await save(false);
+      let result = await res.json();
+      if (res.status === 409 && result.error === 'OPS_REPLACEMENT_CONFIRMATION_REQUIRED') {
+        const current = result.currentPhone ? `\nSố hiện tại: ${result.currentPhone}` : '';
+        const accepted = window.confirm(`Tài khoản Ops hiện tại đã được liên kết.${current}\nBạn có chắc muốn thay thế bằng số ${phone} và Zalo User ID ${userId} không?`);
+        if (!accepted) return;
+        res = await save(true);
+        result = await res.json();
+      }
+      if (!res.ok || !result.success) throw new Error(result.error || 'Không thể lưu tài khoản Ops.');
+      setShowAddOps(false);
+      setOpsRegistrationPhone('');
+      setOpsRegistrationUserId('');
+      await fetchStatus();
+      setActionMessage({ text: result.message || 'Đã lưu tài khoản Ops.', isError: false });
+    } catch (err: any) {
+      setActionMessage({ text: err?.message || 'Không thể lưu tài khoản Ops.', isError: true });
     } finally {
       setIsSavingRouting(false);
     }
@@ -509,15 +555,26 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                 </div>
               </div>
 
-              <button type="button" onClick={() => setShowAddRoutingRole((visible) => !visible)} className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"><Plus className="h-4 w-4" />Thêm / thay số Ops hoặc Supplier</button>
+              <button type="button" onClick={() => setShowAddOps((visible) => !visible)} className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"><Plus className="h-4 w-4" />Add Ops</button>
+
+              {showAddOps && (
+                <form onSubmit={handleRegisterOps} className="grid gap-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4 sm:grid-cols-[1fr_1fr_auto_auto] sm:items-end">
+                  <label className="space-y-1 text-[11px] font-semibold text-slate-600">Số điện thoại Ops
+                    <input value={opsRegistrationPhone} onChange={(e) => setOpsRegistrationPhone(e.target.value)} inputMode="tel" autoComplete="tel" required placeholder="Ví dụ: 0901234567" className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800" />
+                  </label>
+                  <label className="space-y-1 text-[11px] font-semibold text-slate-600">Zalo User ID
+                    <input value={opsRegistrationUserId} onChange={(e) => setOpsRegistrationUserId(e.target.value)} type="text" inputMode="numeric" pattern="[0-9]+" autoComplete="off" required placeholder="Chỉ nhập chữ số" className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800" />
+                  </label>
+                  <button type="submit" disabled={isSavingRouting} className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50">{isSavingRouting ? 'Đang lưu…' : 'Lưu'}</button>
+                  <button type="button" disabled={isSavingRouting} onClick={() => { setShowAddOps(false); setOpsRegistrationPhone(''); setOpsRegistrationUserId(''); }} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Hủy</button>
+                </form>
+              )}
+
+              <button type="button" onClick={() => { setRoutingRoleInput('supplier'); setShowAddRoutingRole((visible) => !visible); }} className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"><Plus className="h-4 w-4" />Thêm / thay Supplier</button>
 
               {showAddRoutingRole && (
                 <form onSubmit={handleAddRoutingRole} className="grid gap-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4 sm:grid-cols-[150px_1fr_1fr_auto] sm:items-end">
-                  <label className="space-y-1 text-[11px] font-semibold text-slate-600">Vai trò
-                    <select value={routingRoleInput} onChange={(e) => setRoutingRoleInput(e.target.value as 'ops' | 'supplier')} className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800">
-                      <option value="ops">DCE Ops</option><option value="supplier">Supplier</option>
-                    </select>
-                  </label>
+                  <input type="hidden" value="supplier" />
                   {routingRoleInput === 'supplier' && <label className="space-y-1 text-[11px] font-semibold text-slate-600">Tên Supplier
                     <input value={routingNameInput} onChange={(e) => setRoutingNameInput(e.target.value)} placeholder="Tên nhà cung cấp" className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800" />
                   </label>}
