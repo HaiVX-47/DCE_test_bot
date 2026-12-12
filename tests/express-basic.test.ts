@@ -451,17 +451,18 @@ test('a rejected Rule Base field does not activate the Gemini failure pause', as
   clearExpressBasicSessionsForTests();
 });
 
-test('Express Basic address handling preserves text and never makes an extra Gemini call', async () => {
+test('Express Basic address handling preserves text when the non-fatal province Gemini fallback times out', async () => {
   let calls = 0;
   const address = await resolveExpressBasicAddress(createEmptyDraft(), 'pickup', '123 Đường ABC', 'CHAT', async () => {
     calls++;
     throw new ChainError('GEMINI_TIMEOUT', { timeoutMs: 30_000 });
   });
   assert.equal(address.valueToSave, '123 Đường ABC');
-  assert.equal(address.geminiCalls, 0);
-  assert.equal(calls, 0);
+  assert.equal(address.geminiCalls, 1);
+  assert.equal(calls, 1);
   assert.equal(address.state.status, 'UNRESOLVED');
   assert.ok(address.traceSteps.some((step) => step.reason === 'ADDRESS_COLLECTED_PROVINCE_REQUIRED'));
+  assert.ok(address.traceSteps.some((step) => step.node === 'province_extraction' && step.reason === 'PROVINCE_EXTRACTION_FAILED'));
 });
 
 test('quote context and prompt trace expose the two-call architecture and token totals', async () => {

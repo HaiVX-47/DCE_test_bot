@@ -6,6 +6,8 @@ import {
   parseGoogleMapsLocation,
   resolveProvinceFromAddress,
 } from '../../../shared/data/vnAdministrative';
+import type { ModelCall } from '../../services/gemini-client';
+import { extractProvinceWithGemini, verifyProvinceName, type ProvinceConversationMessage } from './province-extractor';
 import type {
   ExpressAddressResolutionState,
   ExpressFormInput,
@@ -21,8 +23,8 @@ export interface ExpressAddressResolution {
   /** Always the trimmed customer-provided address, never an inferred replacement. */
   valueToSave: string | null;
   traceSteps: AITraceStep[];
-  geminiCalls: 0;
-  tokenUsage: { promptTokenCount: 0; candidatesTokenCount: 0; totalTokenCount: 0 };
+  geminiCalls: number;
+  tokenUsage: Record<string, unknown> | null;
 }
 const isUrl = (value: string) => /^https?:\/\//iu.test(value);
 const isCoordinate = (value: string) => /^(?:loc:)?\s*-?\d{1,2}\.\d{3,8}\s*,\s*-?\d{1,3}\.\d{3,8}\s*$/iu.test(value);
@@ -44,16 +46,18 @@ function provinceFromMapText(text: string): string | null {
 
 /**
  * Express Basic address handling preserves what the customer entered and
- * resolves only the city needed by Pricing Engine. It never geocodes a street,
- * adds administrative levels, or calls Gemini for address normalization.
+ * resolves only the city needed by Pricing Engine. Gemini is used only as a
+ * non-fatal province fallback for unresolved chat text, then checked against
+ * the existing local province list.
  */
 export async function resolveExpressBasicAddress(
   _currentDraft: ExpressFormInput,
   field: ExpressAddressField,
   rawAddress: string,
   source: ExpressAddressSource,
-  _call?: unknown,
+  modelCall?: ModelCall,
   shouldContinue?: () => Promise<boolean> | boolean,
+  history: ProvinceConversationMessage[] = [],
 ): Promise<ExpressAddressResolution> {
   const started = Date.now();
   const value = rawAddress.trim();
@@ -68,6 +72,8 @@ export async function resolveExpressBasicAddress(
   let resolutionSource = 'CUSTOMER_TEXT';
   let issueCode: string | null = null;
   let mapsTrace: Record<string, unknown> | null = null;
+  let geminiCalls = 0;
+  let tokenUsage: Record<string, unknown> | null = null;
 
   if (!value) {
     issueCode = 'REQUIRED';
@@ -107,13 +113,54 @@ export async function resolveExpressBasicAddress(
       }
     }
   } else {
-    const direct = resolveProvinceFromAddress(value);
-    city = direct.city;
-    resolutionSource = direct.source;
-    if (!city && isCoordinate(value)) {
-      const metadata = extractGoogleMapsMetadata(value);
-      if (metadata.coordinateSource === 'QUERY') city = provinceFromMapText(metadata.areaHint || '');
-      if (city) resolutionSource = 'GOOGLE_MAPS_LOCAL_DATA';
+    const previousResolution = _currentDraft.addressResolution?.[field];
+    const unchangedResolvedAddress = _currentDraft[field].trim() === value
+      && previousResolution?.status === 'RESOLVED'
+      && typeof previousResolution.city === 'string'
+      && Boolean(previousResolution.city.trim());
+    if (unchangedResolvedAddress) {
+      city = previousResolution.city || null;
+      resolutionSource = previousResolution.source || 'PREVIOUSLY_RESOLVED';
+    } else {
+      const direct = resolveProvinceFromAddress(value);
+      city = direct.city;
+      resolutionSource = direct.source;
+      if (!city && isCoordinate(value)) {
+        const metadata = extractGoogleMapsMetadata(value);
+        if (metadata.coordinateSource === 'QUERY') city = provinceFromMapText(metadata.areaHint || '');
+        if (city) resolutionSource = 'GOOGLE_MAPS_LOCAL_DATA';
+      }
+
+      if (!city && inputType === 'TEXT' && source === 'CHAT' && modelCall) {
+        geminiCalls = 1;
+        const extracted = await extractProvinceWithGemini({ address: value, history }, modelCall);
+        tokenUsage = extracted.tokenUsage;
+        const extractedCity = extracted.output?.city ?? null;
+        const verifiedCity = verifyProvinceName(extractedCity);
+        city = verifiedCity;
+        resolutionSource = city ? 'GEMINI_PROVINCE' : 'UNRESOLVED';
+        traceSteps.push({
+          node: 'province_extraction',
+          status: city ? 'ok' : 'info',
+          reason: extracted.errorCode
+            ? 'PROVINCE_EXTRACTION_FAILED'
+            : city ? 'PROVINCE_EXTRACTED_AND_VERIFIED' : 'PROVINCE_NOT_VERIFIED',
+          elapsedMs: extracted.elapsedMs,
+          detail: safeDetail({
+            field,
+            address: value,
+            extractedCity,
+            verifiedCity,
+            status: extracted.errorCode ? 'ERROR' : city ? 'RESOLVED' : 'UNRESOLVED',
+            reason: extracted.errorCode || (city ? 'EXACT_PROVINCE_NAME_OR_ALIAS_MATCH' : 'NO_EXACT_PROVINCE_MATCH'),
+            errorCode: extracted.errorCode,
+            rawOutput: extracted.rawOutput,
+            requestInput: { address: value, history: history.slice(-7) },
+            tokenUsage,
+            elapsedMs: extracted.elapsedMs,
+          }),
+        });
+      }
     }
     if (!city) issueCode = 'PROVINCE_REQUIRED';
   }
@@ -172,7 +219,7 @@ export async function resolveExpressBasicAddress(
     status: city ? 'ok' : 'info',
     reason: city ? 'PROVINCE_READY' : 'ADDRESS_COLLECTED_PROVINCE_REQUIRED',
     elapsedMs: Date.now() - started,
-    detail: safeDetail({ source, field, inputType, rawAddress: value, storedAddress: addressToStore, city, status: state.status, geminiCalls: 0 }),
+    detail: safeDetail({ source, field, inputType, rawAddress: value, storedAddress: addressToStore, city, status: state.status, geminiCalls, tokenUsage }),
   });
 
   return {
@@ -180,7 +227,7 @@ export async function resolveExpressBasicAddress(
     state,
     valueToSave: value && value.length <= 2_000 ? addressToStore : null,
     traceSteps,
-    geminiCalls: 0,
-    tokenUsage: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 },
+    geminiCalls,
+    tokenUsage,
   };
 }

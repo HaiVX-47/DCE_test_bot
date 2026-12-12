@@ -232,6 +232,17 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       addUsage(tokenTotals, result.detail);
       return result;
     };
+    // Province resolution is a best-effort fallback: keep generation guards
+    // and shared token/call accounting, but do not mark a recoverable fallback
+    // error as a fatal conversation/final-response Gemini failure.
+    const provinceModelCall: ModelCall = async (system, input, schema, callOptions) => {
+      await stillCurrent('BEFORE_PROVINCE_EXTRACTION');
+      geminiCallCount += 1;
+      const result = await call(system, input, schema, callOptions);
+      await stillCurrent('AFTER_PROVINCE_EXTRACTION');
+      addUsage(tokenTotals, result.detail);
+      return result;
+    };
 
     session.quoteHistory ||= [];
     session.pendingUpdateIssues ||= [];
@@ -245,6 +256,7 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       receiverPhone: oldDraft.receiverPhone ?? null,
     };
     const history = recentHistory(session.history, message).slice(-7);
+    const provinceHistory = [...history, { role: 'user' as const, content: message }].slice(-7);
     const quoteContext = buildGeminiQuoteContext(session);
     const firstInput = {
       message,
@@ -362,7 +374,15 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
     for (const field of ADDRESS_FIELDS) {
       const rawAddress = analysis.fields[field];
       if (typeof rawAddress !== 'string' || !rawAddress.trim()) continue;
-      const resolution = await resolveExpressBasicAddress(session.draft, field, rawAddress, 'CHAT', guardedCall, () => stillCurrent(`ADDRESS_${field.toUpperCase()}`).then(() => true));
+      const resolution = await resolveExpressBasicAddress(
+        session.draft,
+        field,
+        rawAddress,
+        'CHAT',
+        provinceModelCall,
+        () => stillCurrent(`ADDRESS_${field.toUpperCase()}`).then(() => true),
+        provinceHistory,
+      );
       await stillCurrent(`AFTER_ADDRESS_${field.toUpperCase()}`);
       steps.push(...resolution.traceSteps);
       addressUpdates[field] = resolution.state;

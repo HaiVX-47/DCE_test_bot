@@ -9,13 +9,18 @@ let zbsUpdating = false;
 let zbsCheckRunning = false;
 let zbsEnabled = null;
 let zbsStateGeneration = 0;
+let zbsHealthGeneration = 0;
 const zbsHealthLabels = {
-  ONLINE: 'Đang hoạt động',
+  ONLINE: 'Sẵn sàng',
   UNVERIFIED: 'Chưa xác minh',
   ERROR: 'Có lỗi',
-  DISABLED: 'Đã tắt',
   CHECKING: 'Đang kiểm tra',
 };
+function renderAmiStatus(authenticated, serverOffline = false) {
+  const state = serverOffline ? 'error' : authenticated === true ? 'online' : authenticated === false ? 'error' : 'unverified';
+  $('ami').textContent = serverOffline ? 'Mất kết nối server' : authenticated === true ? 'Online' : authenticated === false ? 'Offline' : 'Chưa xác minh';
+  $('amiStatusDot').className = `status-indicator ${state}`;
+}
 function renderZbsHealth(health = {}) {
   const state = Object.hasOwn(zbsHealthLabels, health.state) ? health.state : 'UNVERIFIED';
   $('zbsHealthState').textContent = zbsHealthLabels[state];
@@ -23,8 +28,16 @@ function renderZbsHealth(health = {}) {
   $('zbsCheckedAt').textContent = fmt(health.lastCheckedAt);
   $('zbsNextCheckAt').textContent = fmt(health.nextCheckAt);
   $('zbsLastSuccessAt').textContent = fmt(health.lastSuccessfulDeliveryAt);
-  $('zbsHealthReason').textContent = health.lastSystemError || health.lastDeliveryFailure || health.lastResult || '—';
-  $('zbsCheckNow').disabled = zbsCheckRunning;
+  $('zbsQuota').textContent = health.remainingQuota != null && health.dailyQuota != null
+    ? `${health.remainingQuota}/${health.dailyQuota}` : '—';
+  $('zbsTemplateStatus').textContent = health.templateStatus || '—';
+  $('zbsGatewayCheck').textContent = health.gatewayCheck?.state === 'PASS' ? 'Kết nối thành công'
+    : health.gatewayCheck?.state === 'FAIL' ? 'Có lỗi' : 'Chưa xác minh';
+  const deliveryErrorIsNew = health.lastSystemErrorAt &&
+    Date.parse(health.lastSystemErrorAt) >= Date.parse(health.checkStartedAt || '');
+  $('zbsHealthReason').textContent = state === 'ERROR' && deliveryErrorIsNew
+    ? health.lastSystemError || health.lastResult || '—' : health.lastResult || '—';
+  $('zbsCheckNow').disabled = zbsCheckRunning || state === 'CHECKING';
 }
 function renderZbsState(enabled) {
   zbsEnabled = typeof enabled === 'boolean' ? enabled : null;
@@ -55,6 +68,7 @@ function renderPhones(rows) {
 }
 async function refresh() {
   const zbsGeneration = zbsStateGeneration;
+  const healthGeneration = zbsHealthGeneration;
   try {
     const [sr, er] = await Promise.all([
       apiFetch('/call-monitoring/api/status', { cache: 'no-store' }),
@@ -63,9 +77,7 @@ async function refresh() {
     if (!sr.ok || !er.ok) throw new Error('Không truy vấn được server local');
     const s = await sr.json();
     const evts = (await er.json()).events || [];
-    $('live').textContent = s.ami.authenticated ? 'AMI ONLINE' : 'AMI OFFLINE';
-    $('live').className = `badge ${s.ami.authenticated ? 'on' : 'off'}`;
-    $('ami').textContent = s.ami.authenticated ? 'Online' : 'Offline';
+    renderAmiStatus(s.ami?.authenticated);
     if (zbsGeneration === zbsStateGeneration && !zbsUpdating) renderZbsState(s.zbs?.enabled);
     $('leadMode').textContent = s.lead?.enabled ? 'LIVE' : 'DRY RUN';
     $('leadCreated').textContent = String(s.lead?.created ?? 0);
@@ -95,7 +107,7 @@ async function refresh() {
     $('adminLastUpdate').textContent = adm.lastUpdatedAt ? fmt(adm.lastUpdatedAt) : 'Chưa cập nhật qua giao diện';
     const sms = s.smsGateway || {};
     $('gatewayStatus').textContent = `${sms.lastResult || 'Chưa kiểm tra'}; lần kiểm tra: ${fmt(sms.lastCheckedAt)}`;
-    renderZbsHealth(sms);
+    if (healthGeneration === zbsHealthGeneration && !zbsCheckRunning) renderZbsHealth(sms);
     const list = $('events'); list.replaceChildren();
     $('eventCount').textContent = String(evts.length);
     const visibleEvents = evts.slice(-100).reverse();
@@ -118,7 +130,10 @@ async function refresh() {
       row.append(when, typeCell, message); list.append(row);
     }
   } catch (error) {
-    $('live').textContent = 'SERVER OFFLINE'; $('live').className = 'badge off';
+    renderAmiStatus(null, true);
+    if (healthGeneration === zbsHealthGeneration && !zbsCheckRunning) {
+      renderZbsHealth({ state: 'UNVERIFIED', lastResult: 'Không kết nối được Backend.' });
+    }
     $('amierror').textContent = error.message;
     if (zbsGeneration === zbsStateGeneration && !zbsUpdating) renderZbsState(null);
   }
@@ -167,8 +182,9 @@ $('zbsToggle').addEventListener('click', async () => {
 
 $('zbsCheckNow').addEventListener('click', async () => {
   if (zbsCheckRunning) return;
+  const healthGeneration = ++zbsHealthGeneration;
   zbsCheckRunning = true;
-  renderZbsHealth({ state: 'CHECKING' });
+  renderZbsHealth({ state: 'CHECKING', lastCheckedAt: $('zbsCheckedAt').textContent, nextCheckAt: $('zbsNextCheckAt').textContent });
   try {
     const response = await apiFetch('/call-monitoring/api/zbs/status/check', {
       method: 'POST', cache: 'no-store',
@@ -177,13 +193,16 @@ $('zbsCheckNow').addEventListener('click', async () => {
     if (!response.ok || !result.success || !result.status) {
       throw new Error(result.error || `HTTP ${response.status}`);
     }
-    renderZbsHealth(result.status);
+    if (healthGeneration === zbsHealthGeneration) renderZbsHealth(result.status);
   } catch (error) {
-    $('zbsHealthState').textContent = 'Không kiểm tra được';
-    $('zbsHealthDot').className = 'status-indicator error';
-    $('zbsHealthReason').textContent = error.message;
+    if (healthGeneration === zbsHealthGeneration) {
+      $('zbsHealthState').textContent = 'Không kiểm tra được';
+      $('zbsHealthDot').className = 'status-indicator error';
+      $('zbsHealthReason').textContent = error.message;
+    }
   } finally {
     zbsCheckRunning = false;
+    zbsHealthGeneration++;
     $('zbsCheckNow').disabled = false;
     await refresh();
   }

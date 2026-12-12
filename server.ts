@@ -25,7 +25,8 @@ import { createCallMonitoringService } from './call-monitoring-service/src/servi
 import { createCallMonitoringRouter } from './src/modules/call-monitoring/routes';
 import { loadCallMonitoringConfig } from './src/modules/call-monitoring/config';
 import { loadTokenCache, startTokenRefreshJob, stopTokenRefreshJob } from './src/modules/zalo/token-manager';
-import { configurePortalTokenWriter, restoreSharedTokenStatus, updateSharedTokens, type SharedTokenPair } from './src/modules/zalo/shared-token-manager';
+import { configurePortalTokenWriter, restoreSharedTokenStatus, sharedTokenStatus, updateSharedTokens, type SharedTokenPair } from './src/modules/zalo/shared-token-manager';
+import { tokenState } from './src/modules/zalo/state';
 async function main() {
   validateConfiguration();
   if (databaseEnabled) {
@@ -39,6 +40,28 @@ async function main() {
   const callMonitoring = createCallMonitoringService({
     config: callMonitoringConfig,
     onUpdateTokens: (pair: SharedTokenPair) => updateSharedTokens(pair, 'manual'),
+    getZbsHealthToken: async () => {
+      if (!databaseState.dbPool ||
+          sharedTokenStatus.state !== 'SYNCED' ||
+          sharedTokenStatus.databaseSaved !== true ||
+          sharedTokenStatus.portalSaved !== true) return null;
+
+      const { rows } = await databaseState.dbPool.query(
+        "SELECT access_token FROM zalo_auth WHERE id = 'default' LIMIT 1"
+      );
+      const accessToken = rows[0]?.access_token;
+      if (!accessToken ||
+          accessToken !== tokenState.currentZaloAccessToken ||
+          String(tokenState.oaId) !== String(callMonitoringConfig.smsServiceZaloOa)) return null;
+
+      return {
+        accessToken,
+        oaId: tokenState.oaId,
+        updatedAt: sharedTokenStatus.lastUpdatedAt,
+        databaseSaved: true,
+        portalSaved: true,
+      };
+    },
   });
   configurePortalTokenWriter(async pair => {
     const result = await callMonitoring.tokenAdmin.writeTokenToPortal(pair);

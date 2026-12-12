@@ -21,9 +21,9 @@ export function removeVietnameseDiacritics(str: string): string {
 
 // 63 Provinces & Municipalities
 export const VN_PROVINCES: Array<{ standardName: string; aliases: string[] }> = [
-  { standardName: 'Hà Nội', aliases: ['hà nội', 'ha noi', 'hn', 'thủ đô'] },
-  { standardName: 'TP. Hồ Chí Minh', aliases: ['tp hồ chí minh', 'hồ chí minh', 'ho chi minh', 'hcm', 'tphcm', 'tp hcm', 'sài gòn', 'sai gon', 'sg'] },
-  { standardName: 'Hải Phòng', aliases: ['hải phòng', 'hai phong', 'hp'] },
+  { standardName: 'Hà Nội', aliases: ['hà nội', 'ha noi', 'hanoi', 'hn', 'thủ đô'] },
+  { standardName: 'TP. Hồ Chí Minh', aliases: ['tp hồ chí minh', 'hồ chí minh', 'ho chi minh', 'hcm', 'hcmc', 'tphcm', 'tp hcm', 'sài gòn', 'sai gon', 'sg'] },
+  { standardName: 'Hải Phòng', aliases: ['hải phòng', 'hai phong', 'haiphong', 'hp'] },
   { standardName: 'Đà Nẵng', aliases: ['đà nẵng', 'da nang', 'đn', 'dn'] },
   { standardName: 'Cần Thơ', aliases: ['cần thơ', 'can tho', 'ct'] },
   { standardName: 'Quảng Ninh', aliases: ['quảng ninh', 'quang ninh', 'qn'] },
@@ -247,18 +247,13 @@ export function resolveProvinceFromAddress(rawAddress: string): ProvinceResoluti
   if (!text) return { city: null, source: 'UNRESOLVED', candidates: [] };
 
   const explicitMatches = VN_PROVINCES
-    .filter((province) => province.aliases.some((alias) => {
-      const compactLength = removeVietnameseDiacritics(alias).replace(/[^a-z0-9]/gu, '').length;
-      if (compactLength < 4) return false;
-      return containsLocationToken(text, alias);
-    }))
+    .filter((province) => province.aliases.some((alias) => containsLocationToken(text, alias)))
     .map((province) => province.standardName);
-  const explicit = [...new Set(explicitMatches)];
-  if (explicit.length === 1) {
-    return { city: explicit[0], source: 'EXPLICIT_PROVINCE', candidates: explicit };
+  if (explicitMatches.length === 1) {
+    return { city: explicitMatches[0], source: 'EXPLICIT_PROVINCE', candidates: explicitMatches };
   }
-  if (explicit.length > 1) {
-    return { city: null, source: 'AMBIGUOUS', candidates: explicit };
+  if (explicitMatches.length > 1) {
+    return { city: null, source: 'AMBIGUOUS', candidates: explicitMatches };
   }
 
   // Match full administrative names only. Curated aliases include popular
