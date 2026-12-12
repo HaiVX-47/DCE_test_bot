@@ -1,3 +1,4 @@
+
 // Internal application settings; not environment variables.
 // Change these in code only when the corresponding integration is ready.
 // Never commit real secrets here or share a ZIP containing them.
@@ -16,7 +17,7 @@ export const runtime = {
     refreshAfterHours: 18,
     refreshCheckIntervalMinutes: 30,
     // Do not refresh until the Portal/SMS Service owner has been verified.
-    refreshOwnershipConfirmed: false,
+    refreshOwnershipConfirmed: true,
   },
   chatbot: {
     rideModel: 'gemini-3.1-flash-lite',
