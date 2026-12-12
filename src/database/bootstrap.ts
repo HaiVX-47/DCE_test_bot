@@ -17,12 +17,14 @@ import { paymentState } from '../modules/payment/state';
 import { asteriskState, inMemoryCallLogs } from '../modules/asterisk/state';
 import { pricingState } from '../modules/pricing/state';
 import { tokenState } from '../modules/zalo/state';
+import { migrateLegacyOpsAccounts } from '../modules/supplier/ops-registration';
 
 export async function initDatabaseAndRestore() {
   if (!databaseState.dbPool) return;
   try {
     await databaseState.dbPool.query(fs.readFileSync(path.join(ROOT_DIR, 'src/database/migrations/001_express.sql'), 'utf8'));
     console.log('[Database] PostgreSQL tables (auth, sessions, CRM, shipping_orders) initialized successfully.');
+    await migrateLegacyOpsAccounts({ database: databaseState, supplier: supplierState });
 
     // Restore the operator-controlled Zalo live flag before loading tokens.
     const liveSetting = await databaseState.dbPool.query(`SELECT value FROM bot_settings WHERE key = 'zalo_live' LIMIT 1`);
@@ -155,14 +157,13 @@ export async function initDatabaseAndRestore() {
 
     // 6. Restore DCE Ops, Default Supplier, Payment Bank & Asterisk ZNS Configuration from PostgreSQL
     try {
-      const settingsRes = await databaseState.dbPool.query(`SELECT key, value FROM bot_settings WHERE key IN ('dce_ops_phone', 'dce_ops_user_id', 'default_supplier_name', 'default_supplier_phone', 'default_supplier_user_id', 'payment_bank_id', 'payment_account_no', 'payment_account_name', 'zalo_zns_template_id')`);
+      const settingsRes = await databaseState.dbPool.query(`SELECT key, value FROM bot_settings WHERE key IN ('dce_ops_phone', 'default_supplier_name', 'default_supplier_phone', 'default_supplier_user_id', 'payment_bank_id', 'payment_account_no', 'payment_account_name', 'zalo_zns_template_id')`);
       const settingsMap = new Map<string, string>();
       for (const row of settingsRes.rows) {
         settingsMap.set(row.key, row.value ?? '');
       }
 
       if (settingsMap.has('dce_ops_phone')) supplierState.dceOpsPhone = settingsMap.get('dce_ops_phone') || '';
-      if (settingsMap.has('dce_ops_user_id')) supplierState.dceOpsUserId = settingsMap.get('dce_ops_user_id') || '';
       if (settingsMap.has('default_supplier_name')) supplierState.defaultSupplierName = settingsMap.get('default_supplier_name') || '';
       if (settingsMap.has('default_supplier_phone')) supplierState.defaultSupplierPhone = settingsMap.get('default_supplier_phone') || '';
       if (settingsMap.has('default_supplier_user_id')) supplierState.defaultSupplierUserId = settingsMap.get('default_supplier_user_id') || '';
@@ -184,15 +185,6 @@ export async function initDatabaseAndRestore() {
           status: r.status,
           createdAt: r.created_at ? new Date(r.created_at).toLocaleString('vi-VN') : '',
         });
-      }
-
-      if (!supplierState.dceOpsUserId && supplierState.dceOpsPhone) {
-        const tailOps = supplierState.dceOpsPhone.replace(/\D/g, '').slice(-9);
-        const phoneMatch = await databaseState.dbPool.query(`SELECT user_id FROM crm_customers WHERE phone LIKE $1 ORDER BY last_interaction DESC LIMIT 1`, [`%${tailOps}%`]);
-        if (phoneMatch.rows.length > 0 && phoneMatch.rows[0].user_id) {
-          supplierState.dceOpsUserId = phoneMatch.rows[0].user_id;
-          console.log(`[Database] Auto-linked DCE Ops Zalo User ID from customer phone match: ${supplierState.dceOpsUserId}`);
-        }
       }
 
       if (!supplierState.defaultSupplierUserId && supplierState.defaultSupplierPhone) {

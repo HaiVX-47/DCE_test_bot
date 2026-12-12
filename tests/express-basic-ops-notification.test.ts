@@ -1,6 +1,7 @@
 import './setup';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { databaseState } from '../src/database/connection';
 import { supplierState } from '../src/modules/supplier/state';
 import { buildOpsNotificationMessage, sendExpressBasicOpsNotification } from '../src/chatbot/express-basic/ops-notification';
 import { createEmptyDraft } from '../src/chatbot/express-basic/draft';
@@ -13,7 +14,7 @@ import { pricingState } from '../src/modules/pricing/state';
 
 function makeSession(mode: 'NORMAL' | 'TEST' = 'NORMAL', channel: 'ZALO' | 'WEB_TEST' = 'ZALO'): ExpressBasicSession {
   return {
-    sessionId: `ops-notification-${mode}-${channel}`,
+    sessionId: `ops-notification-${mode}-${channel}-${Math.random()}`,
     owner: channel === 'WEB_TEST'
       ? { channel, experimentId: 'local-experiment' }
       : { channel, mode, oaId: 'oa-test', customerId: 'customer-test', recipientUserId: 'customer-test', conversationSessionId: 'conversation-test' },
@@ -39,9 +40,30 @@ function makeSession(mode: 'NORMAL' | 'TEST' = 'NORMAL', channel: 'ZALO' | 'WEB_
   };
 }
 
-test('production Ops notification uses the linked Ops account and accepted draft fields', async () => {
+function installOpsAccounts(
+  ids: string[],
+  options: { fail?: boolean; gate?: Promise<void> } = {},
+) {
+  const previousPool = databaseState.dbPool;
+  let queryCount = 0;
+  databaseState.dbPool = {
+    query: async () => {
+      queryCount++;
+      if (options.gate) await options.gate;
+      if (options.fail) throw new Error('OPS_DB_READ_FAILED');
+      return { rows: ids.map((user_id, index) => ({ user_id, created_at: new Date(index) })) };
+    },
+  } as never;
+  return {
+    queryCount: () => queryCount,
+    restore: () => { databaseState.dbPool = previousPool; },
+  };
+}
+
+test('production notification queries once and sends the accepted draft to all current Ops', async () => {
+  const db = installOpsAccounts(['ops-a', 'ops-b', 'ops-c']);
   const oldOpsUser = supplierState.dceOpsUserId;
-  supplierState.dceOpsUserId = 'linked-ops-user';
+  supplierState.dceOpsUserId = 'legacy-stale-ops';
   try {
     const session = makeSession();
     const calls: Array<{ userId: string; text: string }> = [];
@@ -50,13 +72,14 @@ test('production Ops notification uses the linked Ops account and accepted draft
       return { success: true };
     });
 
+    assert.equal(db.queryCount(), 1);
     assert.equal(result.status, 'ok');
     assert.equal(result.mode, 'PRODUCTION');
     assert.equal(result.orderId, session.sessionId);
-    assert.equal(result.recipientCount, 1);
-    assert.equal(result.sentCount, 1);
-    assert.equal(calls.length, 1);
-    assert.equal(calls[0].userId, 'linked-ops-user');
+    assert.equal(result.recipientCount, 3);
+    assert.equal(result.sentCount, 3);
+    assert.equal(result.failedCount, 0);
+    assert.deepEqual(calls.map(({ userId }) => userId), ['ops-a', 'ops-b', 'ops-c']);
     assert.match(calls[0].text, /Địa chỉ lấy hàng: 293 phố Vọng, Hà Nội/u);
     assert.match(calls[0].text, /Địa chỉ giao hàng: 123 đường Lạch Tray, Hải Phòng/u);
     assert.match(calls[0].text, /2 × Hoa quả — 5 kg, 30 × 20 × 15 cm/u);
@@ -66,84 +89,193 @@ test('production Ops notification uses the linked Ops account and accepted draft
     assert.equal(session.opsNotification?.status, 'SENT');
   } finally {
     supplierState.dceOpsUserId = oldOpsUser;
+    db.restore();
   }
 });
 
-test('#test Ops notification sends the warning prefix before the shared message', async () => {
-  const oldOpsUser = supplierState.dceOpsUserId;
-  supplierState.dceOpsUserId = 'linked-ops-user';
+test('one database Ops UID receives one notification', async () => {
+  const db = installOpsAccounts(['single-ops']);
   try {
-    const session = makeSession('TEST');
-    let sentText = '';
-    const result = await sendExpressBasicOpsNotification(session, null, async (_userId, text) => {
-      sentText = text;
+    const sent: string[] = [];
+    const result = await sendExpressBasicOpsNotification(makeSession(), null, async (userId) => {
+      sent.push(userId);
       return { success: true };
     });
-    assert.equal(result.mode, 'TEST');
-    assert.equal(sentText.split('\n')[0], '⚠️ ĐÂY CHỈ LÀ TEST – KHÔNG XỬ LÝ ĐƠN HÀNG');
-    assert.ok(sentText.includes('🔔 YÊU CẦU VẬN CHUYỂN MỚI – ĐI CHUNG EXPRESS'));
-    assert.equal(session.opsNotification?.status, 'SENT');
+    assert.equal(result.recipientCount, 1);
+    assert.equal(result.sentCount, 1);
+    assert.deepEqual(sent, ['single-ops']);
   } finally {
-    supplierState.dceOpsUserId = oldOpsUser;
+    db.restore();
   }
 });
 
-test('local Web Test never sends an Ops notification', async () => {
-  const session = makeSession('NORMAL', 'WEB_TEST');
-  let attempts = 0;
-  const result = await sendExpressBasicOpsNotification(session, null, async () => {
-    attempts++;
-    return { success: true };
-  });
-  assert.equal(result.status, 'skip');
-  assert.equal(result.mode, 'WEB_TEST');
-  assert.equal(attempts, 0);
-  assert.equal(session.opsNotification, undefined);
-});
-
-test('concurrent and repeated execution is idempotent for one session', async () => {
-  const oldOpsUser = supplierState.dceOpsUserId;
-  supplierState.dceOpsUserId = 'linked-ops-user';
+test('empty Ops database returns an error and performs no sends', async () => {
+  const db = installOpsAccounts([]);
   try {
-    const session = makeSession();
-    let attempts = 0;
-    let release!: () => void;
-    const blocked = new Promise<void>((resolve) => { release = resolve; });
-    const sender = async () => {
-      attempts++;
-      await blocked;
-      return { success: true };
-    };
-    const first = sendExpressBasicOpsNotification(session, null, sender);
-    const concurrent = await sendExpressBasicOpsNotification(session, null, sender);
-    assert.equal(concurrent.duplicateSuppressed, true);
-    assert.equal(attempts, 1);
-    release();
-    await first;
-    const replay = await sendExpressBasicOpsNotification(session, null, sender);
-    assert.equal(replay.duplicateSuppressed, true);
-    assert.equal(attempts, 1);
+    const result = await sendExpressBasicOpsNotification(makeSession(), null, async () => {
+      assert.fail('Must not send without Ops accounts');
+    });
+    assert.equal(result.status, 'error');
+    assert.equal(result.reason, 'OPS_ZALO_ACCOUNT_NOT_LINKED');
+    assert.equal(result.recipientCount, 0);
+    assert.equal(result.failedCount, 0);
   } finally {
+    db.restore();
+  }
+});
+
+test('database unavailable or lookup failure does not fall back to the legacy UID', async () => {
+  const previousPool = databaseState.dbPool;
+  const oldOpsUser = supplierState.dceOpsUserId;
+  supplierState.dceOpsUserId = 'legacy-stale-ops';
+  try {
+    databaseState.dbPool = null;
+    const unavailable = await sendExpressBasicOpsNotification(makeSession(), null, async () => {
+      assert.fail('Must not send without the database');
+    });
+    assert.equal(unavailable.status, 'error');
+    assert.equal(unavailable.reason, 'OPS_ACCOUNT_LOOKUP_FAILED');
+    assert.equal(unavailable.failedCount, 0);
+
+    const db = installOpsAccounts([], { fail: true });
+    try {
+      const failedLookup = await sendExpressBasicOpsNotification(makeSession(), null, async () => {
+        assert.fail('Must not fall back to the legacy Ops UID');
+      });
+      assert.equal(failedLookup.reason, 'OPS_ACCOUNT_LOOKUP_FAILED');
+      assert.equal(failedLookup.failedCount, 0);
+      assert.equal(db.queryCount(), 1);
+    } finally {
+      db.restore();
+    }
+  } finally {
+    databaseState.dbPool = previousPool;
     supplierState.dceOpsUserId = oldOpsUser;
   }
 });
 
-test('Zalo send failure is recorded and not retried on replay', async () => {
-  const oldOpsUser = supplierState.dceOpsUserId;
-  supplierState.dceOpsUserId = 'linked-ops-user';
+test('continues sequential delivery after a false send result or sender exception', async () => {
+  const db = installOpsAccounts(['ops-a', 'ops-b', 'ops-c']);
+  try {
+    const falseAttempts: string[] = [];
+    const partial = await sendExpressBasicOpsNotification(makeSession(), null, async (userId) => {
+      falseAttempts.push(userId);
+      return { success: userId !== 'ops-b' };
+    });
+    assert.deepEqual(falseAttempts, ['ops-a', 'ops-b', 'ops-c']);
+    assert.equal(partial.reason, 'OPS_PARTIAL_SEND_FAILED');
+    assert.equal(partial.recipientCount, 3);
+    assert.equal(partial.sentCount, 2);
+    assert.equal(partial.failedCount, 1);
+
+    const exceptionAttempts: string[] = [];
+    const withException = await sendExpressBasicOpsNotification(makeSession(), null, async (userId) => {
+      exceptionAttempts.push(userId);
+      if (userId === 'ops-b') throw new Error('ZALO_SEND_EXCEPTION');
+      return { success: true };
+    });
+    assert.deepEqual(exceptionAttempts, ['ops-a', 'ops-b', 'ops-c']);
+    assert.equal(withException.reason, 'OPS_PARTIAL_SEND_FAILED');
+    assert.equal(withException.sentCount, 2);
+    assert.equal(withException.failedCount, 1);
+  } finally {
+    db.restore();
+  }
+});
+
+test('all failed attempts use ZALO_SEND_FAILED and the batch is not retried', async () => {
+  const db = installOpsAccounts(['ops-a', 'ops-b']);
   try {
     const session = makeSession();
     let attempts = 0;
     const sender = async () => { attempts++; return { success: false }; };
     const result = await sendExpressBasicOpsNotification(session, null, sender);
     const replay = await sendExpressBasicOpsNotification(session, null, sender);
-    assert.equal(result.status, 'error');
-    assert.equal(result.failedCount, 1);
+    assert.equal(result.reason, 'ZALO_SEND_FAILED');
+    assert.equal(result.failedCount, 2);
+    assert.equal(result.sentCount, 0);
     assert.equal(session.opsNotification?.status, 'FAILED');
     assert.equal(replay.duplicateSuppressed, true);
-    assert.equal(attempts, 1);
+    assert.equal(attempts, 2);
   } finally {
-    supplierState.dceOpsUserId = oldOpsUser;
+    db.restore();
+  }
+});
+
+test('does not query Ops for Web Test', async () => {
+  const db = installOpsAccounts(['must-not-query']);
+  try {
+    const session = makeSession('NORMAL', 'WEB_TEST');
+    let attempts = 0;
+    const result = await sendExpressBasicOpsNotification(session, null, async () => {
+      attempts++;
+      return { success: true };
+    });
+    assert.equal(result.status, 'skip');
+    assert.equal(result.mode, 'WEB_TEST');
+    assert.equal(attempts, 0);
+    assert.equal(db.queryCount(), 0);
+    assert.equal(session.opsNotification, undefined);
+  } finally {
+    db.restore();
+  }
+});
+
+test('#test notification keeps the warning prefix', async () => {
+  const db = installOpsAccounts(['test-ops']);
+  try {
+    let sentText = '';
+    const result = await sendExpressBasicOpsNotification(makeSession('TEST'), null, async (_userId, text) => {
+      sentText = text;
+      return { success: true };
+    });
+    assert.equal(result.mode, 'TEST');
+    assert.equal(sentText.split('\n')[0], '⚠️ ĐÂY CHỈ LÀ TEST – KHÔNG XỬ LÝ ĐƠN HÀNG');
+    assert.ok(sentText.includes('🔔 YÊU CẦU VẬN CHUYỂN MỚI – ĐI CHUNG EXPRESS'));
+  } finally {
+    db.restore();
+  }
+});
+
+test('concurrent and repeated calls are suppressed while the database lookup is pending', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const db = installOpsAccounts(['ops-a', 'ops-b'], { gate });
+  try {
+    const session = makeSession();
+    const sent: string[] = [];
+    const sender = async (userId: string) => { sent.push(userId); return { success: true }; };
+    const first = sendExpressBasicOpsNotification(session, null, sender);
+    const concurrent = await sendExpressBasicOpsNotification(session, null, sender);
+    assert.equal(concurrent.duplicateSuppressed, true);
+    assert.equal(db.queryCount(), 1);
+    assert.deepEqual(sent, []);
+    release();
+    await first;
+    const replay = await sendExpressBasicOpsNotification(session, null, sender);
+    assert.equal(replay.duplicateSuppressed, true);
+    assert.deepEqual(sent, ['ops-a', 'ops-b']);
+    assert.equal(db.queryCount(), 1);
+  } finally {
+    release();
+    db.restore();
+  }
+});
+
+test('preserves 19- and 20-digit UIDs as exact strings', async () => {
+  const ids = ['1234567890123456789', '98765432109876543210'];
+  const db = installOpsAccounts(ids);
+  try {
+    const sent: string[] = [];
+    const result = await sendExpressBasicOpsNotification(makeSession(), null, async (userId) => {
+      sent.push(userId);
+      return { success: true };
+    });
+    assert.deepEqual(sent, ids);
+    assert.equal(result.recipientCount, 2);
+    assert.equal(result.sentCount, 2);
+  } finally {
+    db.restore();
   }
 });
 
@@ -157,9 +289,8 @@ test('formatter omits unrecorded optional customer and note fields', () => {
 });
 
 test('Express Basic sends Ops notice only on the incomplete-to-complete transition', async () => {
-  const oldOpsUser = supplierState.dceOpsUserId;
+  const db = installOpsAccounts(['linked-ops-user']);
   const oldRoutes = pricingState.activeStandardRoutes;
-  supplierState.dceOpsUserId = 'linked-ops-user';
   pricingState.activeStandardRoutes = [];
   try {
     const session = makeSession('TEST');
@@ -209,7 +340,7 @@ test('Express Basic sends Ops notice only on the incomplete-to-complete transiti
     await processExpressBasic(session, 'Tôi đã gửi thông tin rồi', replayCall, options);
     assert.equal(sent.length, 1);
   } finally {
-    supplierState.dceOpsUserId = oldOpsUser;
+    db.restore();
     pricingState.activeStandardRoutes = oldRoutes;
   }
 });

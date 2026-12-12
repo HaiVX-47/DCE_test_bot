@@ -1,5 +1,6 @@
 import { formatVnd } from '../../modules/pricing/engine';
-import { supplierState } from '../../modules/supplier/state';
+import { databaseState } from '../../database/connection';
+import { listOpsAccounts } from '../../modules/supplier/ops-registration';
 import { sendOpsShippingNotice } from '../../modules/zalo/messaging/notifications/chatbot';
 import type { ExpressBasicSession } from './types';
 import type { QuoteRecord } from './pricing/types';
@@ -68,10 +69,8 @@ export function buildOpsNotificationMessage(
 }
 
 /**
- * Sends one Ops notification for a newly completed shipping draft.
- * The session marker is set synchronously before the first await, so concurrent
- * replays cannot issue a second Zalo message. FAILED is retained as a terminal
- * attempt state to avoid duplicate delivery when Zalo's response is ambiguous.
+ * Sends a shipping notification to all registered Ops accounts.
+ * The session marker is set before the first await to suppress duplicate batches.
  */
 export async function sendExpressBasicOpsNotification(
   session: ExpressBasicSession,
@@ -82,35 +81,84 @@ export async function sendExpressBasicOpsNotification(
     ? 'WEB_TEST'
     : session.owner.mode === 'TEST' ? 'TEST' : 'PRODUCTION';
   const orderId = session.sessionId;
+  const base = {
+    mode,
+    orderId,
+    recipientCount: 0,
+    sentCount: 0,
+    failedCount: 0,
+    duplicateSuppressed: false,
+  };
 
   if (mode === 'WEB_TEST') {
-    return { mode, orderId, recipientCount: 0, sentCount: 0, failedCount: 0, duplicateSuppressed: false, status: 'skip', reason: 'WEB_TEST_LOCAL_NO_REAL_OPS_SEND' };
+    return { ...base, status: 'skip', reason: 'WEB_TEST_LOCAL_NO_REAL_OPS_SEND' };
   }
 
   if (session.opsNotification) {
-    return { mode, orderId, recipientCount: supplierState.dceOpsUserId?.trim() ? 1 : 0, sentCount: 0, failedCount: 0, duplicateSuppressed: true, status: 'skip', reason: `OPS_NOTIFICATION_${session.opsNotification.status}_ALREADY_RECORDED` };
+    return {
+      ...base,
+      duplicateSuppressed: true,
+      status: 'skip',
+      reason: `OPS_NOTIFICATION_${session.opsNotification.status}_ALREADY_RECORDED`,
+    };
   }
 
-  // Claim before awaiting any external work. The existing session lock also
-  // serializes Production and #test controller updates for this session.
+  // Claim before database lookup or sender calls so concurrent replays cannot
+  // start a second notification batch for this session.
   session.opsNotification = { status: 'SENDING', updatedAt: Date.now() };
-  const recipientId = supplierState.dceOpsUserId?.trim();
-  if (!recipientId) {
-    session.opsNotification = { status: 'FAILED', updatedAt: Date.now(), reason: 'OPS_ZALO_ACCOUNT_NOT_LINKED' };
-    return { mode, orderId, recipientCount: 0, sentCount: 0, failedCount: 1, duplicateSuppressed: false, status: 'error', reason: 'OPS_ZALO_ACCOUNT_NOT_LINKED' };
+
+  let recipientIds: string[];
+  try {
+    const accounts = await listOpsAccounts(databaseState);
+    recipientIds = accounts.map((account) => account.userId);
+  } catch {
+    session.opsNotification = { status: 'FAILED', updatedAt: Date.now(), reason: 'OPS_ACCOUNT_LOOKUP_FAILED' };
+    return { ...base, status: 'error', reason: 'OPS_ACCOUNT_LOOKUP_FAILED' };
   }
 
-  try {
-    const message = buildOpsNotificationMessage(session, quote, mode);
-    const result = await sender(recipientId, message);
-    if (!result.success) {
-      session.opsNotification = { status: 'FAILED', updatedAt: Date.now(), reason: 'ZALO_SEND_FAILED' };
-      return { mode, orderId, recipientCount: 1, sentCount: 0, failedCount: 1, duplicateSuppressed: false, status: 'error', reason: 'ZALO_SEND_FAILED' };
-    }
-    session.opsNotification = { status: 'SENT', updatedAt: Date.now() };
-    return { mode, orderId, recipientCount: 1, sentCount: 1, failedCount: 0, duplicateSuppressed: false, status: 'ok', reason: 'SHIPPING_INFORMATION_COMPLETE' };
-  } catch {
-    session.opsNotification = { status: 'FAILED', updatedAt: Date.now(), reason: 'ZALO_SEND_EXCEPTION' };
-    return { mode, orderId, recipientCount: 1, sentCount: 0, failedCount: 1, duplicateSuppressed: false, status: 'error', reason: 'ZALO_SEND_EXCEPTION' };
+  const recipientCount = recipientIds.length;
+  if (recipientCount === 0) {
+    session.opsNotification = { status: 'FAILED', updatedAt: Date.now(), reason: 'OPS_ZALO_ACCOUNT_NOT_LINKED' };
+    return { ...base, status: 'error', reason: 'OPS_ZALO_ACCOUNT_NOT_LINKED' };
   }
+
+  let message: string;
+  try {
+    message = buildOpsNotificationMessage(session, quote, mode);
+  } catch {
+    session.opsNotification = { status: 'FAILED', updatedAt: Date.now(), reason: 'OPS_MESSAGE_BUILD_FAILED' };
+    return { ...base, recipientCount, status: 'error', reason: 'OPS_MESSAGE_BUILD_FAILED' };
+  }
+
+  let sentCount = 0;
+  let failedCount = 0;
+  for (const userId of recipientIds) {
+    try {
+      const result = await sender(userId, message);
+      if (result.success) sentCount++;
+      else failedCount++;
+    } catch {
+      failedCount++;
+    }
+  }
+
+  const success = failedCount === 0;
+  const reason = success
+    ? 'SHIPPING_INFORMATION_COMPLETE'
+    : sentCount > 0 ? 'OPS_PARTIAL_SEND_FAILED' : 'ZALO_SEND_FAILED';
+
+  session.opsNotification = {
+    status: success ? 'SENT' : 'FAILED',
+    updatedAt: Date.now(),
+    ...(success ? {} : { reason }),
+  };
+
+  return {
+    ...base,
+    recipientCount,
+    sentCount,
+    failedCount,
+    status: success ? 'ok' : 'error',
+    reason,
+  };
 }
