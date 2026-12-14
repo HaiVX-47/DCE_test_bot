@@ -4,7 +4,7 @@ import test from 'node:test';
 import { ThinkingLevel, type ModelCall } from '../src/chatbot/services/gemini-client';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
 import type { ExpressBasicAnalysis, ExpressBasicSession } from '../src/chatbot/express-basic/types';
-import { EXPRESS_BASIC_FINAL_SCHEMA, EXPRESS_BASIC_FINAL_SYSTEM, EXPRESS_BASIC_SCHEMA, EXPRESS_BASIC_SYSTEM } from '../src/chatbot/express-basic/prompt';
+import { EXPRESS_BASIC_GEMINI_1_SYSTEM, EXPRESS_BASIC_GEMINI_2_5_SYSTEM, EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_3_SYSTEM, EXPRESS_BASIC_GEMINI_4_SYSTEM, EXPRESS_BASIC_FINAL_SCHEMA, EXPRESS_BASIC_FINAL_SYSTEM, EXPRESS_BASIC_SCHEMA, EXPRESS_BASIC_SYSTEM } from '../src/chatbot/express-basic/prompt';
 import { validateConversationAnalysis } from '../src/chatbot/express-basic/validator';
 import { clearResolvedPendingUpdateIssues, createEmptyDraft, rememberPendingUpdateIssues, updateDraft } from '../src/chatbot/express-basic/draft';
 import { clearExpressBasicSessionsForTests, getOrCreateSession } from '../src/chatbot/express-basic/session';
@@ -20,15 +20,19 @@ const baseAnalysis = (overrides: Partial<ExpressBasicAnalysis> = {}): ExpressBas
   ...overrides,
 });
 const modelCall = (first: unknown, final: unknown = { reply: 'Em đã xử lý thông tin vừa cập nhật.' }, calls?: Array<{ system: string; input: any; schema: unknown; level: unknown }>): ModelCall => {
-  let count = 0;
   return async (system, input, schema, level) => {
     calls?.push({ system, input: input as any, schema, level });
     if (system === GEMINI_TIME_VALIDATOR_SYSTEM) {
-      count += 1;
       const value = { valid: true, reply: 'Thời gian hợp lệ.' };
       return { value, detail: { rawOutput: JSON.stringify(value), metadata: { thoughtsTokenCount: 1, promptTokenCount: 5, candidatesTokenCount: 2, totalTokenCount: 8 } } };
     }
-    const value = count++ === 0 ? first : final;
+    const value = system === EXPRESS_BASIC_GEMINI_1_SYSTEM || system === EXPRESS_BASIC_GEMINI_3_SYSTEM
+      ? first
+      : system === EXPRESS_BASIC_GEMINI_2_5_SYSTEM
+        ? { decision: 'UNCLEAR' }
+        : system === EXPRESS_BASIC_GEMINI_2_SYSTEM || system === EXPRESS_BASIC_GEMINI_4_SYSTEM
+          ? final
+          : first;
     return { value, detail: { rawOutput: JSON.stringify(value), metadata: { thoughtsTokenCount: 2, promptTokenCount: 20, candidatesTokenCount: 5, totalTokenCount: 27 } } };
   };
 };
@@ -188,33 +192,40 @@ test('a malformed requested weight update is ignored without pricing from the st
   assert.equal(getCurrentValidation(current).status, 'NEED_CLARIFICATION');
   assert.equal(current.quoteHistory.length, 0);
   assert.equal(result.geminiFailureCode, undefined);
-  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'json_validation' && step.reason === 'PARTIAL_VALIDATION_IGNORED_LOCAL_FIELDS'));
+  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'shipping_validation' && step.reason?.includes('PARTIAL_VALIDATION')));
   clearExpressBasicSessionsForTests();
 });
 
-test('a greeting uses the first Gemini reply and makes one call only', async () => {
+test('a greeting is extracted by Gemini 1 and answered by Gemini 2', async () => {
   clearExpressBasicSessionsForTests();
   const current = session('unified-greeting');
   const calls: Array<{ system: string; input: any; schema: unknown; level: unknown }> = [];
-  const result = await processExpressBasic(current, 'Chào bạn', modelCall(baseAnalysis({ reply: 'Chào anh/chị, em hỗ trợ gì ạ?' }), undefined, calls));
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].system, EXPRESS_BASIC_SYSTEM);
+  const result = await processExpressBasic(current, 'Chào bạn', modelCall(baseAnalysis(), { reply: 'Chào anh/chị, em hỗ trợ gì ạ?' }, calls));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].system, EXPRESS_BASIC_GEMINI_1_SYSTEM);
   assert.deepEqual(calls[0].schema, EXPRESS_BASIC_SCHEMA);
+  assert.equal(calls[1].system, EXPRESS_BASIC_GEMINI_2_SYSTEM);
   assert.equal(calls[0].level, ThinkingLevel.MINIMAL);
   assert.equal(result.reply, 'Chào anh/chị, em hỗ trợ gì ạ?');
   assert.equal(result.intent, null);
   assert.equal(result.aiTrace?.architecture, 'EXPRESS_BASIC');
   assert.equal(result.aiTrace?.thinkingLevel, ThinkingLevel.MINIMAL);
-  assert.equal(result.aiTrace?.totalTokenCount, 27);
-  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'gemini_conversation'));
-  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'gemini_final_response' && step.status === 'skip'));
+  assert.equal(result.aiTrace?.totalTokenCount, 54);
+  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'gemini_1_shipping_extraction'));
+  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'gemini_2_shipping_reply'));
   clearExpressBasicSessionsForTests();
 });
 
-test('the two Express Basic prompts retain extraction guidance and backend-owned quote wording', () => {
-  assert.ok(EXPRESS_BASIC_SYSTEM.includes('Dựa vào ngữ cảnh hội thoại và trạng thái đơn hàng để xác định đúng ý định của khách. Phân biệt cung cấp mới, bổ sung, chỉnh sửa, nhắc lại, xác nhận và giả định. Chỉ cập nhật khi có đủ căn cứ; nếu chưa rõ, hãy hỏi lại.'));
-  assert.ok(EXPRESS_BASIC_FINAL_SYSTEM.includes('Báo giá mới được Backend tự động thông báo. Khi có báo giá mới, không lặp lại nội dung báo giá; tập trung trả lời khách và thu thập thông tin còn thiếu.'));
-  assert.ok(!EXPRESS_BASIC_FINAL_SYSTEM.includes('Nếu có báo giá mới, thông báo kết quả cho khách hàng.'));
+test('Express Basic prompts separate shipping extraction from customer-facing replies', () => {
+  assert.ok(EXPRESS_BASIC_GEMINI_1_SYSTEM.includes('Không trích xuất tên hoặc số điện thoại người gửi/người nhận.'));
+  assert.ok(EXPRESS_BASIC_GEMINI_1_SYSTEM.includes('Một tin nhắn có thể có nhiều thao tác độc lập.'));
+  assert.ok(EXPRESS_BASIC_GEMINI_2_SYSTEM.includes('Backend quyết định validation, xác nhận thông tin vận chuyển, báo giá'));
+  assert.ok(!EXPRESS_BASIC_GEMINI_1_SYSTEM.includes('"reply"'));
+  assert.ok(EXPRESS_BASIC_GEMINI_2_5_SYSTEM.includes('EDIT_REQUESTED'));
+  assert.ok(EXPRESS_BASIC_GEMINI_3_SYSTEM.includes('shippingUpdateRequested'));
+  assert.ok(EXPRESS_BASIC_GEMINI_4_SYSTEM.includes('allowContactCollection'));
+  assert.ok(EXPRESS_BASIC_SYSTEM === EXPRESS_BASIC_GEMINI_1_SYSTEM);
+  assert.ok(EXPRESS_BASIC_FINAL_SYSTEM === EXPRESS_BASIC_GEMINI_2_SYSTEM);
 });
 
 test('first-turn system prompt documents the extraction contract and validator accepts normalized weight examples', () => {
@@ -228,7 +239,7 @@ test('first-turn system prompt documents the extraction contract and validator a
     'tối đa 30 phần tử, mỗi phần tử tối đa 200 ký tự',
     'tối đa 300 ký tự',
     'tối đa 2000 ký tự.',
-  ]) assert.ok(EXPRESS_BASIC_SYSTEM.includes(phrase), `Prompt thiếu: ${phrase}`);
+  ]) assert.ok(EXPRESS_BASIC_GEMINI_1_SYSTEM.includes(phrase), `Prompt thiếu: ${phrase}`);
 
   const normalizedWeights = [
     { text: '10 cân hoa quả', weight: 10, weightUnit: 'kg' as const },
@@ -267,32 +278,26 @@ test('first-turn system prompt documents the extraction contract and validator a
   assert.equal(addressOnly.fields.destination, null);
   assert.equal(addressOnly.fields.items, null);
   assert.equal(addressOnly.fields.deliveryTime, null);
-  assert.ok(EXPRESS_BASIC_SYSTEM.includes('Không tạo mặt hàng trùng lặp khi khách chỉ nhắc lại thông tin cũ.'));
+  assert.ok(EXPRESS_BASIC_GEMINI_1_SYSTEM.includes('Không tạo hàng trùng khi khách chỉ nhắc lại thông tin cũ.'));
 });
 
-test('combined question and shipping update is validated, repriced once, and gets one final Gemini response', async () => {
+test('complete shipping from a combined question waits for fixed customer confirmation before pricing', async () => {
   clearExpressBasicSessionsForTests();
   const current = session('unified-mixed');
   const calls: Array<{ system: string; input: any; schema: unknown; level: unknown }> = [];
   const extraction = baseAnalysis({ fields: { ...baseAnalysis().fields, ...fullShipping, items: [item('Hoa quả', 5)] }, requestQuote: true, reply: 'Khách hỏi thêm về giá.' });
   const result = await processExpressBasic(current, 'Gửi 5kg hoa quả từ Hà Nội đi Hải Phòng, chiều mai. Có tính giá được không?', modelCall(extraction, { reply: 'Dạ, em đã ghi nhận tuyến và đang có phương án giá dự kiến. Anh/chị cho em xin tên và số điện thoại người gửi, người nhận nhé.' }, calls));
-  assert.equal(calls.length, 3);
-  assert.equal(calls[0].system, EXPRESS_BASIC_SYSTEM);
-  assert.equal(calls[1].system, GEMINI_TIME_VALIDATOR_SYSTEM);
-  assert.equal(calls[2].system, EXPRESS_BASIC_FINAL_SYSTEM);
-  assert.deepEqual(calls[2].schema, EXPRESS_BASIC_FINAL_SCHEMA);
-  assert.equal(calls[2].level, ThinkingLevel.MINIMAL);
+  assert.ok(calls.some((call) => call.system === EXPRESS_BASIC_GEMINI_1_SYSTEM));
+  assert.equal(calls.some((call) => call.system === EXPRESS_BASIC_GEMINI_2_SYSTEM || call.system === EXPRESS_BASIC_GEMINI_4_SYSTEM), false);
   assert.equal(result.draft.pickup, fullShipping.pickup);
   assert.equal(result.draft.destination, fullShipping.destination);
   assert.equal(result.draft.items[0].weight, 5);
-  assert.equal(result.quoteVersion, 1);
-  assert.equal(result.quote?.status, 'SUCCESS');
-  assert.equal(current.quoteHistory.length, 1);
-  assert.match(result.reply, /tên và số điện thoại/u);
-  assert.equal((calls[2].input as any).shippingComplete, true);
-  assert.deepEqual((calls[2].input as any).missingContactFields, ['senderName', 'senderPhone', 'receiverName', 'receiverPhone']);
-  assert.equal((calls[2].input as any).quoteUpdated, true);
-  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'pricing' && step.reason === 'QUOTE_VERSION_UPDATED'));
+  assert.equal(result.quoteVersion, undefined);
+  assert.equal(result.quote, undefined);
+  assert.equal(current.quoteHistory.length, 0);
+  assert.equal(result.deliveryTransition?.type, 'SHIPPING_CONFIRMATION');
+  assert.match(result.reply, /1\. Xác nhận/u);
+  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'shipping_confirmation_required'));
   clearExpressBasicSessionsForTests();
 });
 
@@ -311,31 +316,29 @@ test('a partial shipping update gets one final response listing backend missing 
   clearExpressBasicSessionsForTests();
 });
 
-test('contact fields are stored and shown to CRM without incrementing shipping draftVersion or generating a new quote', async () => {
+test('Gemini 1 ignores contact fields because contact collection belongs to route B', async () => {
   clearExpressBasicSessionsForTests();
   const current = session('unified-contact');
   const seeded = updateDraft(current, fullShipping, 'FORM');
   assert.equal(seeded.validation.status, 'VALID');
-  const quote = maybeGenerateQuote(current, { source: 'CHAT' }).quote!;
   const beforeVersion = current.draftVersion;
   const fields = { ...baseAnalysis().fields, senderName: 'Nguyễn Văn An', senderPhone: '0912 345 678' };
   const calls: Array<{ system: string; input: any; schema: unknown; level: unknown }> = [];
   const result = await processExpressBasic(current, 'Người gửi Nguyễn Văn An, số 0912345678', modelCall(baseAnalysis({ fields }), { reply: 'Em đã lưu tên và số điện thoại người gửi, còn thiếu thông tin người nhận ạ.' }, calls));
-  assert.equal(result.draft.senderName, 'Nguyễn Văn An');
-  assert.equal(result.draft.senderPhone, '0912345678');
+  assert.equal(result.draft.senderName, null);
+  assert.equal(result.draft.senderPhone, null);
   const traceText = JSON.stringify(result.aiTrace);
   assert.equal(traceText.includes('Nguyễn Văn An'), false);
   assert.equal(traceText.includes('0912345678'), false);
   assert.equal(current.draftVersion, beforeVersion);
-  assert.equal(current.quoteHistory.length, 1);
+  assert.equal(current.quoteHistory.length, 0);
   assert.equal(result.quoteVersion, undefined);
-  assert.equal((calls[1].input as any).currentQuote.quoteNumber, quote.quoteVersion);
-  assert.deepEqual((calls[1].input as any).missingContactFields, ['receiverName', 'receiverPhone']);
-  assert.equal(JSON.stringify(current.quoteHistory[0].draftSnapshot).includes('senderPhone'), false);
+  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'gemini_1_shipping_extraction'));
+  assert.ok(!result.aiTrace?.steps.some((step) => step.node === 'gemini_3_contact_extraction'));
   clearExpressBasicSessionsForTests();
 });
 
-test('contact edit does not overwrite accepted shipping data and invalid contact is rejected independently', async () => {
+test('Gemini 1 cannot update contact fields or overwrite shipping data', async () => {
   clearExpressBasicSessionsForTests();
   const current = session('unified-contact-reject');
   const seeded = updateDraft(current, fullShipping, 'FORM');
@@ -343,27 +346,30 @@ test('contact edit does not overwrite accepted shipping data and invalid contact
   current.draft.senderName = 'Nguyễn Văn An';
   const fields = { ...baseAnalysis().fields, pickup: null, senderPhone: '123' };
   const calls: Array<{ system: string; input: any; schema: unknown; level: unknown }> = [];
-  await processExpressBasic(current, 'Số điện thoại là 123', modelCall(baseAnalysis({ fields }), { reply: 'Số điện thoại chưa hợp lệ, anh/chị vui lòng kiểm tra lại ạ.' }, calls));
+  const result = await processExpressBasic(current, 'Số điện thoại là 123', modelCall(baseAnalysis({ fields }), { reply: 'Số điện thoại chưa hợp lệ, anh/chị vui lòng kiểm tra lại ạ.' }, calls));
   assert.equal(current.draft.pickup, fullShipping.pickup);
   assert.equal(current.draft.senderName, 'Nguyễn Văn An');
   assert.equal(current.draft.senderPhone, null);
-  assert.ok((calls[1].input as any).rejectedFields.some((field: any) => field.field === 'senderPhone' && field.code === 'PHONE_INVALID'));
+  assert.ok(calls.some((call) => call.system === EXPRESS_BASIC_GEMINI_1_SYSTEM));
+  assert.equal(calls.some((call) => call.system === EXPRESS_BASIC_GEMINI_3_SYSTEM), false);
+  assert.ok(result.aiTrace?.steps.some((step) => step.node === 'gemini_1_shipping_extraction'));
   clearExpressBasicSessionsForTests();
 });
 
-test('final response receives all quote versions in actual order with shipping snapshots and without contact data', async () => {
+test('Gemini 2 receives current quote history only when shipping needs clarification', async () => {
   clearExpressBasicSessionsForTests();
   const current = session('unified-quote-history');
   const seeded = updateDraft(current, fullShipping, 'FORM');
   assert.equal(seeded.validation.status, 'VALID');
   current.draft.senderPhone = '0912345678';
   for (let i = 0; i < 7; i++) maybeGenerateQuote(current, { source: 'CHAT', forceRefresh: true });
+  current.draft.deliveryTime = '';
   const calls: Array<{ system: string; input: any; schema: unknown; level: unknown }> = [];
   await processExpressBasic(current, 'Anh cho tôi xem lại giá gần nhất', modelCall(baseAnalysis({ requestQuote: true }), { reply: 'Đây là báo giá gần nhất ạ.' }, calls));
-  const finalInput = calls[1].input as any;
+  const finalInput = calls.find((call) => call.system === EXPRESS_BASIC_GEMINI_2_SYSTEM)!.input as any;
   assert.equal(finalInput.quoteHistory.length, 7);
   assert.deepEqual(finalInput.quoteHistory.map((quote: any) => quote.quoteNumber), [1, 2, 3, 4, 5, 6, 7]);
-  assert.equal(finalInput.currentQuote.quoteNumber, 7);
+  assert.equal(finalInput.currentQuote, null, 'a stale quote must not be presented as current after the draft changes');
   assert.ok(finalInput.quoteHistory[0].shippingSnapshot.pickup);
   assert.equal(JSON.stringify(finalInput.quoteHistory).includes('senderPhone'), false);
   clearExpressBasicSessionsForTests();
@@ -413,24 +419,24 @@ test('Gemini failure on call one returns a failure signal without creating an as
   clearExpressBasicSessionsForTests();
 });
 
-test('Gemini failure on call two preserves Rule Base accepted draft and quote changes', async () => {
+test('Gemini 2 failure preserves Rule Base accepted shipping changes', async () => {
   clearExpressBasicSessionsForTests();
   const current = session('gemini-failure-second-call');
   const seeded = updateDraft(current, fullShipping, 'FORM');
   assert.equal(seeded.validation.status, 'VALID');
-  maybeGenerateQuote(current, { source: 'CHAT' });
+  current.draft.deliveryTime = '';
   const originalVersion = current.draftVersion;
   let calls = 0;
-  const result = await processExpressBasic(current, 'Thêm 10kg quần áo', async () => {
+  const result = await processExpressBasic(current, 'Thêm 10kg quần áo', async (system) => {
     calls++;
-    if (calls === 1) return { value: baseAnalysis({ fields: { ...baseAnalysis().fields, items: [item('Quần áo', 10)] } }), detail: {} };
+    if (system === EXPRESS_BASIC_GEMINI_1_SYSTEM) return { value: baseAnalysis({ fields: { ...baseAnalysis().fields, items: [item('Quần áo', 10)] } }), detail: {} };
     throw new ChainError('GEMINI_QUOTA_EXCEEDED', { status: 429 });
   });
-  assert.equal(calls, 2);
+  assert.ok(calls >= 2);
   assert.equal(result.geminiFailureCode, 'GEMINI_QUOTA_EXCEEDED');
   assert.deepEqual(result.draft.items.map((entry) => [entry.name, entry.weight]), [['Hoa quả', 5], ['Quần áo', 10]]);
   assert.equal(result.draftVersion, originalVersion + 1);
-  assert.equal(current.quoteHistory.at(-1)?.draftVersion, result.draftVersion);
+  assert.equal(current.quoteHistory.length, 0);
   assert.equal(current.history.length, 0);
   clearExpressBasicSessionsForTests();
 });

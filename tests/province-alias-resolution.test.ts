@@ -11,6 +11,7 @@ import type { ExpressBasicAnalysis } from '../src/chatbot/express-basic/types';
 import type { ModelCall } from '../src/chatbot/services/gemini-client';
 import { adaptExpressDraftToPricing } from '../src/chatbot/express-basic/pricing/adapter';
 import { calculateDCExpressPriceFromShippingInfo } from '../src/modules/pricing/engine';
+import { acknowledgeFlowDelivery } from '../src/chatbot/express-basic/flow';
 
 test('Rule Base matches short aliases case-insensitively and respects word boundaries', () => {
   const cases: Array<[string, string | null, string]> = [
@@ -86,5 +87,9 @@ test('short alias ambiguity falls through Province Extractor and prices Hải Ph
   assert.equal(adapted.shippingInfo.sender.city, 'Hải Phòng');
   assert.equal(adapted.shippingInfo.receiver.city, 'Hà Nội');
   assert.equal(calculateDCExpressPriceFromShippingInfo(adapted.shippingInfo).hasStandardPrice, true);
-  assert.ok(result.quoteVersion && result.quoteVersion > 0);
+  assert.equal(result.quoteVersion, undefined, 'complete shipping awaits the customer confirmation before pricing');
+  assert.equal(result.deliveryTransition?.type, 'SHIPPING_CONFIRMATION');
+  acknowledgeFlowDelivery(session, result.deliveryTransition);
+  const quote = await processExpressBasic(session, '1', model, { channel: 'WEB_TEST' });
+  assert.ok(quote.quoteVersion && quote.quoteVersion > 0);
 });

@@ -20,6 +20,7 @@ import { buildGeminiFailureReply } from '../express-basic/failure-reply';
 import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, replaceClosedSessionWithNewOrder, resetZaloSession, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { expressDraftToCrmInfo } from '../express-basic/crm-adapter';
+import { acknowledgeFlowDelivery } from '../express-basic/flow';
 import { routeTestMessage } from './test-controller';
 import type { AITrace } from '../../shared/types';
 
@@ -436,6 +437,11 @@ export async function handleZaloConversationEvent(
           if (!await generationStillCurrent('BEFORE_SEND')) return;
           const sent = await sendChatbotReply(userId, result.reply);
           if (sent) {
+            if (!await generationStillCurrent('AFTER_SEND')) return;
+            acknowledgeFlowDelivery(expressSession, result.deliveryTransition);
+            result.route = (expressSession.flow?.stage === 'WAITING_PRICE_ACCEPTANCE' || expressSession.flow?.stage === 'COLLECTING_CONTACTS') ? 'B' : 'A';
+            result.stage = expressSession.flow?.stage;
+            result.aiTrace?.steps.push({ node: 'quote_delivery', status: 'info', reason: result.deliveryTransition ? 'ZALO_OUTBOUND_ACKNOWLEDGED' : 'NO_FLOW_TRANSITION', detail: { route: result.route, stage: result.stage, transition: result.deliveryTransition?.type ?? null } });
             expressSession.history.push({ role: 'model', content: result.reply });
             if (result.formPath) expressSession.formSent = true;
             expressSession.updatedAt = Date.now();

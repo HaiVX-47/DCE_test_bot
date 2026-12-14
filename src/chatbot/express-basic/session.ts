@@ -30,6 +30,7 @@ function newSession(sessionId: string, owner: ExpressSessionOwner, experimentId?
     owner,
     ...(experimentId ? { experimentId } : {}),
     formSent: false,
+    flow: { stage: 'COLLECTING_SHIPPING', confirmationVersion: null, confirmedShippingVersion: null, acceptedQuoteVersion: null },
     formToken: null,
     draftVersion: 0,
     status: 'ACTIVE',

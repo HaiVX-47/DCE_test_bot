@@ -4,17 +4,19 @@ import { ChainError, errorDetail, safeDetail } from '../chains/trace';
 import { cleanPhoneNumber, isValidVNPhone } from '../extraction/express';
 import type { AITrace, AITraceStep } from '../../shared/types';
 import type { FormValidationIssue } from '../../modules/forms/express/types';
-import type { ExpressBasicAnalysis, ExpressBasicResponse, ExpressBasicSession, ExpressBasicDraft } from './types';
-import { EXPRESS_BASIC_FINAL_SCHEMA, EXPRESS_BASIC_FINAL_SYSTEM, EXPRESS_BASIC_SCHEMA, EXPRESS_BASIC_SYSTEM, getExpressBasicBusinessKnowledge } from './prompt';
+import type { ExpressBasicAnalysis, ExpressBasicResponse, ExpressBasicSession, ExpressBasicDraft, ExpressContactAnalysis, ExpressShippingAnalysis } from './types';
+import { EXPRESS_BASIC_GEMINI_1_SCHEMA, EXPRESS_BASIC_GEMINI_1_SYSTEM, EXPRESS_BASIC_GEMINI_2_5_SCHEMA, EXPRESS_BASIC_GEMINI_2_5_SYSTEM, EXPRESS_BASIC_GEMINI_2_SCHEMA, EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_3_SCHEMA, EXPRESS_BASIC_GEMINI_3_SYSTEM, EXPRESS_BASIC_GEMINI_4_SCHEMA, EXPRESS_BASIC_GEMINI_4_SYSTEM, getExpressBasicBusinessKnowledge } from './prompt';
 import { EXPRESS_REPLIES } from './rules';
 import { invalidateFormToken } from './session';
 import { sendExpressBasicOpsNotification, type OpsMessageSender } from './ops-notification';
 import { createEmptyDraft, clearResolvedPendingUpdateIssues, isCompletenessBlockingIssue, rememberPendingUpdateIssues, updateDraft } from './draft';
 import { resolveExpressBasicAddress } from './info/address';
-import { validateConversationAnalysis, validateFinalResponse, type IgnoredGeminiField } from './validator';
+import { validateContactAnalysis, validateFinalResponse, validateShippingAnalysis, validateShippingConfirmation, type IgnoredGeminiField } from './validator';
 import { formatVietnamCurrentDateTime, GEMINI_TIME_VALIDATOR_TIMEZONE, validateDeliveryTime } from './time-validator';
 import { buildGeminiQuoteContext, getCurrentValidation, getValidCurrentQuote, isPriceInquiry, maybeGenerateQuote, toPublicQuote } from './pricing/service';
 import type { QuoteRecord } from './pricing/types';
+import { canCollectContacts, ensureFlow, getCurrentRoute, parseExactPriceAcceptance, parseExactShippingConfirmation, resetShippingFlow, setFlowStage } from './flow';
+import { normalizeFormWeight } from '../../modules/forms/express/validator';
 
 type GeminiTraceMetrics = Pick<AITrace, 'thinkingLevel' | 'thoughtsTokenCount' | 'promptTokenCount' | 'candidatesTokenCount' | 'totalTokenCount'>;
 type TokenTotals = { thoughtsTokenCount: number; promptTokenCount: number; candidatesTokenCount: number; totalTokenCount: number };
@@ -45,6 +47,15 @@ function traceDetail(value: unknown, privateValues: string[] = [], depth = 0): u
   return value;
 }
 
+function extractedContactValues(value: unknown): string[] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return [];
+  const fields = (value as Record<string, unknown>).fields;
+  if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return [];
+  return CONTACT_FIELDS
+    .map((field) => (fields as Record<string, unknown>)[field])
+    .filter((entry): entry is string => typeof entry === 'string' && entry.trim().length >= 3);
+}
+
 function addUsage(totals: TokenTotals, detail?: Record<string, unknown>): void {
   const metadata = detail?.metadata && typeof detail.metadata === 'object' ? detail.metadata as Record<string, unknown> : {};
   for (const key of ['thoughtsTokenCount', 'promptTokenCount', 'candidatesTokenCount', 'totalTokenCount'] as const) {
@@ -70,8 +81,10 @@ function makeTrace(startedAt: number, reply: string, steps: AITraceStep[], sourc
 }
 
 function response(session: ExpressBasicSession, reply: string, startedAt: number, steps: AITraceStep[], source: AITrace['source'], replySource: NonNullable<AITrace['replySource']>, validation?: ExpressBasicResponse['validation'], traceReason?: string, usage?: GeminiTraceMetrics, quote?: QuoteRecord | null, spamAssessment?: ExpressBasicResponse['spamAssessment'], newOrder = false): ExpressBasicResponse {
+  const flow = ensureFlow(session);
   return {
     architecture: 'EXPRESS_BASIC', intent: null, reply, formPath: null,
+    route: getCurrentRoute(session), stage: flow.stage,
     formSent: session.formSent, closed: session.status === 'CLOSED',
     ...(newOrder ? { newOrder: true } : {}), draft: session.draft,
     draftVersion: session.draftVersion, ...(validation ? { validation } : {}),
@@ -197,6 +210,39 @@ function collectAcceptedFields(before: ExpressBasicDraft, after: ExpressBasicDra
   return result;
 }
 
+function toShippingAnalysis(value: ExpressShippingAnalysis): ExpressBasicAnalysis {
+  return {
+    fields: { ...value.fields, senderName: null, senderPhone: null, receiverName: null, receiverPhone: null },
+    unresolvedFields: value.unresolvedFields, requestQuote: value.requestQuote, stopRequested: value.stopRequested,
+    spamAssessment: value.spamAssessment, reply: '', ...(value.ignoredFields ? { ignoredFields: value.ignoredFields } : {}),
+  };
+}
+
+function formatShippingConfirmation(draft: ExpressBasicDraft): string {
+  const lines = ['Dạ, anh/chị kiểm tra giúp em thông tin vận chuyển sau ạ:', `📍 Điểm lấy hàng: ${draft.pickup}`, `📍 Điểm giao hàng: ${draft.destination}`, '📦 Hàng hóa:'];
+  let total = 0;
+  let allWeighted = draft.items.length > 0;
+  for (const item of draft.items) {
+    const quantity = (item.quantity || 1) > 1 ? `${item.quantity} kiện ` : '';
+    const weight = typeof item.weight === 'number' && item.weightUnit ? `${item.weight} ${item.weightUnit}` : '';
+    const dimensions = item.dimensions && [item.dimensions.length, item.dimensions.width, item.dimensions.height].every((v) => typeof v === 'number' && v > 0)
+      ? `${item.dimensions.length} × ${item.dimensions.width} × ${item.dimensions.height} cm` : '';
+    const unitWeight = normalizeFormWeight(item.weight, item.weightUnit);
+    if (unitWeight === null) allWeighted = false;
+    else total += unitWeight * (item.quantity || 1);
+    lines.push(`• ${quantity}${item.name || 'Hàng hóa'}${weight ? ` — ${weight}` : ''}${dimensions ? `${weight ? ', ' : ' — '}${dimensions}` : ''}`);
+  }
+  if (allWeighted) lines.push(`• Tổng khối lượng: ${Number(total.toFixed(3))} kg`);
+  lines.push(`🕒 Thời gian giao nhận: ${draft.deliveryTime}`);
+  if (draft.notes?.trim()) lines.push(`📝 Ghi chú: ${draft.notes.trim()}`);
+  lines.push('', 'Thông tin đã chính xác chưa ạ?', '1. Xác nhận', '2. Cần chỉnh sửa');
+  return lines.join('\n');
+}
+
+function contactFieldsOnly(analysis: ExpressContactAnalysis): ExpressBasicAnalysis['fields'] {
+  return { pickup: null, destination: null, items: null, deliveryTime: null, senderName: analysis.fields.senderName, senderPhone: analysis.fields.senderPhone, receiverName: analysis.fields.receiverName, receiverPhone: analysis.fields.receiverPhone, notes: null };
+}
+
 export async function processExpressBasic(session: ExpressBasicSession, message: string, call: ModelCall = callGemini, options: ExpressBasicProcessOptions = {}): Promise<ExpressBasicResponse> {
   const receivedAt = options.receivedAt ?? Date.now();
   const startedAt = Date.now();
@@ -204,166 +250,222 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
   const tokenTotals: TokenTotals = { thoughtsTokenCount: 0, promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 };
   let geminiFailureCode: string | undefined;
   let geminiFailureStage = 'INITIALIZATION';
-  let geminiCallCount = 0;
-  steps.push({ node: 'express_basic', status: 'info', reason: session.owner.channel === 'ZALO' ? 'ZALO_SHARED_EXPRESS_BASIC' : 'WEB_TEST_EXPRESS_BASIC', detail: safeDetail({ sessionId: session.sessionId, owner: session.owner, status: session.status }) });
+  let activeComponent = 'GEMINI_1';
   let startedNewOrder = false;
-  try {
-    const stillCurrent = async (stage: string): Promise<void> => {
-      if (options.shouldContinue && !await options.shouldContinue()) {
-        steps.push({ node: 'express_basic_generation', status: 'skip', reason: 'HUMAN_HANDOVER_SUPERSEDED', detail: { stage } });
-        throw new Error('EXPRESS_BASIC_SUPERSEDED');
-      }
-    };
-    await stillCurrent('BEFORE_CONVERSATION');
-    const guardedCall: ModelCall = async (system, input, schema, callOptions) => {
-      await stillCurrent('BEFORE_GEMINI_CALL');
-      geminiCallCount += 1;
-      geminiFailureStage = `GEMINI_CALL_${geminiCallCount}`;
-      let result;
-      try {
-        result = await call(system, input, schema, callOptions);
-      } catch (error) {
-        if (!(error instanceof Error && error.message === 'EXPRESS_BASIC_SUPERSEDED')) {
-          geminiFailureCode = error instanceof ChainError ? error.code : 'GEMINI_ERROR';
-        }
-        throw error;
-      }
-      await stillCurrent('AFTER_GEMINI_CALL');
-      addUsage(tokenTotals, result.detail);
-      return result;
-    };
-    // Province resolution is a best-effort fallback: keep generation guards
-    // and shared token/call accounting, but do not mark a recoverable fallback
-    // error as a fatal conversation/final-response Gemini failure.
-    const provinceModelCall: ModelCall = async (system, input, schema, callOptions) => {
-      await stillCurrent('BEFORE_PROVINCE_EXTRACTION');
-      geminiCallCount += 1;
-      const result = await call(system, input, schema, callOptions);
-      await stillCurrent('AFTER_PROVINCE_EXTRACTION');
-      addUsage(tokenTotals, result.detail);
-      return result;
-    };
+  let deliveryTransition: ExpressBasicResponse['deliveryTransition'];
+  let spamAssessment: ExpressBasicResponse['spamAssessment'] = { isSpam: false, reason: 'BACKEND_DETERMINISTIC_FLOW_OR_NOT_ASSESSED' };
+  steps.push({ node: 'express_basic', status: 'info', reason: session.owner.channel === 'ZALO' ? 'ZALO_SHARED_EXPRESS_BASIC' : 'WEB_TEST_EXPRESS_BASIC', detail: safeDetail({ sessionId: session.sessionId, owner: session.owner, status: session.status }) });
 
+  const stillCurrent = async (stage: string): Promise<void> => {
+    if (options.shouldContinue && !await options.shouldContinue()) {
+      steps.push({ node: 'express_basic_generation', status: 'skip', reason: 'HUMAN_HANDOVER_SUPERSEDED', detail: { stage } });
+      throw new Error('EXPRESS_BASIC_SUPERSEDED');
+    }
+  };
+  const guardedCall: ModelCall = async (system, input, schema, callOptions) => {
+    const component = activeComponent;
+    await stillCurrent(`BEFORE_${component}`);
+    geminiFailureStage = component;
+    try {
+      const result = await call(system, input, schema, callOptions);
+      await stillCurrent(`AFTER_${component}`);
+      addUsage(tokenTotals, result.detail);
+      return result;
+    } catch (error) {
+      if (!(error instanceof Error && error.message === 'EXPRESS_BASIC_SUPERSEDED')) geminiFailureCode = error instanceof ChainError ? error.code : 'GEMINI_ERROR';
+      throw error;
+    }
+  };
+  const modelOptions = (component: string) => { activeComponent = component; return ThinkingLevel.MINIMAL; };
+  const traceCall = (node: string, component: string, prompt: string, schema: unknown, input: unknown, result: { value: unknown; detail: Record<string, unknown> }, parsed: unknown, elapsedMs: number, privateValues: string[] = []) => {
+    steps.push({ node, status: 'ok', reason: `${component}_COMPLETED`, elapsedMs, detail: traceDetail({ component, input, systemPrompt: prompt, jsonSchema: schema, rawOutput: result.detail?.rawOutput ?? JSON.stringify(result.value), parsedOutput: parsed, requestConfig: { model: chatbotAI.gemini.model, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: chatbotAI.gemini.timeoutMs }, tokenUsage: result.detail?.metadata || null, elapsedMs }, privateValues) as Record<string, unknown> });
+  };
+  const appendHistoryAndResponse = (reply: string, source: AITrace['source'], replySource: NonNullable<AITrace['replySource']>, validation?: ExpressBasicResponse['validation'], quote?: QuoteRecord | null, reason?: string): ExpressBasicResponse => {
+    session.history.push({ role: 'user', content: message }, { role: 'model', content: reply });
+    if (session.history.length > 40) session.history.splice(0, session.history.length - 40);
+    session.updatedAt = Date.now();
+    const result = response(session, reply, startedAt, steps, source, replySource, validation, reason, metrics(tokenTotals), quote, spamAssessment, startedNewOrder);
+    if (deliveryTransition) result.deliveryTransition = deliveryTransition;
+    return result;
+  };
+  const callFinalReply = async (component: 'GEMINI_2' | 'GEMINI_4', prompt: string, schema: unknown, input: unknown): Promise<string> => {
+    const node = component === 'GEMINI_2' ? 'gemini_2_shipping_reply' : 'gemini_4_contact_reply';
+    const started = Date.now();
+    const result = await guardedCall(prompt, input, schema, modelOptions(component));
+    let parsed: { reply: string };
+    try { parsed = validateFinalResponse(result.value); }
+    catch (error) { geminiFailureCode = 'GEMINI_INVALID_RESPONSE'; geminiFailureStage = component; throw new ChainError('GEMINI_INVALID_RESPONSE', errorDetail(error)); }
+    traceCall(node, component, prompt, schema, input, result, parsed, Date.now() - started, [session.draft.senderName || '', session.draft.receiverName || '']);
+    return parsed.reply;
+  };
+  const quoteAfterConfirmation = async (): Promise<ExpressBasicResponse> => {
+    const flow = ensureFlow(session);
+    const validation = getCurrentValidation(session);
+    if (validation.status !== 'VALID' || validation.rejected.length) {
+      resetShippingFlow(session);
+      steps.push({ node: 'shipping_confirmation_result', status: 'skip', reason: 'CURRENT_SHIPPING_INVALID' });
+      return appendHistoryAndResponse(EXPRESS_REPLIES.informationRejected, 'rule', 'RULE_BASE', validation);
+    }
+    const wasConfirmed = flow.confirmedShippingVersion === session.draftVersion;
+    flow.confirmedShippingVersion = session.draftVersion;
+    flow.stage = 'WAITING_QUOTE';
+    const quoteResult = maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: session.quoteHistory.at(-1)?.draftVersion !== session.draftVersion });
+    steps.push(...quoteResult.traceSteps);
+    const quote = quoteResult.quote;
+    steps.push({ node: 'pricing', status: quote?.status === 'SUCCESS' ? 'ok' : quote?.status === 'ERROR' ? 'error' : 'info', reason: quote ? 'QUOTE_AFTER_CONFIRMED_SHIPPING' : 'QUOTE_NOT_CREATED', detail: { quoteVersion: quote?.quoteVersion ?? null, quoteStatus: quote?.status ?? null, draftVersion: session.draftVersion } });
+    if (!wasConfirmed) {
+      const notification = await sendExpressBasicOpsNotification(session, quote, options.opsMessageSender);
+      steps.push({ node: 'ops_notification', status: notification.status, reason: 'SHIPPING_CONFIRMED', detail: safeDetail({ mode: notification.mode, recipientCount: notification.recipientCount, sentCount: notification.sentCount, failedCount: notification.failedCount, duplicateSuppressed: notification.duplicateSuppressed }) });
+    }
+    if (quote?.status === 'SUCCESS') {
+      const reply = [quote.reply, '', 'Anh/chị có đồng ý với mức giá trên không ạ?', '1. Đồng ý', '2. Không đồng ý'].join('\n');
+      deliveryTransition = { type: 'QUOTE', draftVersion: session.draftVersion, quoteVersion: quote.quoteVersion };
+      steps.push({ node: 'quote_delivery', status: 'info', reason: 'QUOTE_AWAITING_OUTBOUND_ACK', detail: { quoteVersion: quote.quoteVersion, draftVersion: session.draftVersion } });
+      return appendHistoryAndResponse(reply, 'rule', 'RULE_BASE', validation, quote, 'QUOTE_GENERATED_AFTER_SHIPPING_CONFIRMATION');
+    }
+    flow.stage = 'WAITING_QUOTE';
+    return appendHistoryAndResponse(quote?.reply || EXPRESS_REPLIES.fallback, quote?.status === 'ERROR' ? 'error' : 'rule', 'RULE_BASE', validation, quote, 'QUOTE_NOT_AVAILABLE');
+  };
+
+  try {
+    await stillCurrent('BEFORE_CONVERSATION');
     session.quoteHistory ||= [];
     session.pendingUpdateIssues ||= [];
     const oldDraft = session.draft as Partial<ExpressBasicDraft>;
-    session.draft = {
-      ...createEmptyDraft(),
-      ...session.draft,
-      senderName: oldDraft.senderName ?? null,
-      senderPhone: oldDraft.senderPhone ?? null,
-      receiverName: oldDraft.receiverName ?? null,
-      receiverPhone: oldDraft.receiverPhone ?? null,
-    };
+    session.draft = { ...createEmptyDraft(), ...session.draft,
+      senderName: oldDraft.senderName ?? null, senderPhone: oldDraft.senderPhone ?? null,
+      receiverName: oldDraft.receiverName ?? null, receiverPhone: oldDraft.receiverPhone ?? null };
+    const flow = ensureFlow(session);
     const history = recentHistory(session.history, message).slice(-7);
     const provinceHistory = [...history, { role: 'user' as const, content: message }].slice(-7);
-    const quoteContext = buildGeminiQuoteContext(session);
-    const firstInput = {
-      message,
-      history,
-      businessKnowledge: getExpressBasicBusinessKnowledge(),
-      currentDraft: session.draft,
-      currentValidation: getCurrentValidation(session),
-      currentQuote: quoteContext.currentQuote,
-      quoteHistory: quoteContext.quoteHistory,
-    };
-    steps.push({ node: 'draft_read', status: 'info', reason: 'CURRENT_DRAFT_AND_VALIDATION_SENT_TO_GEMINI', detail: traceDetail({ draftVersion: session.draftVersion, currentDraft: session.draft, currentValidation: firstInput.currentValidation }) as Record<string, unknown> });
+    let shippingEditNeedsClarification = false;
+    steps.push({ node: 'express_route', status: 'info', reason: 'ROUTE_SELECTED', detail: { route: getCurrentRoute(session), stage: flow.stage, draftVersion: session.draftVersion } });
 
-    const firstStarted = Date.now();
-    const firstCall = await guardedCall(EXPRESS_BASIC_SYSTEM, firstInput, EXPRESS_BASIC_SCHEMA, ThinkingLevel.MINIMAL);
-    let analysis: ExpressBasicAnalysis;
-    try {
-      analysis = validateConversationAnalysis(firstCall.value);
-    } catch (error) {
-      geminiFailureCode = 'GEMINI_INVALID_RESPONSE';
-      geminiFailureStage = 'CONVERSATION_RESPONSE_VALIDATION';
-      throw new ChainError('GEMINI_INVALID_RESPONSE', errorDetail(error));
+    // Route B: post-quote acceptance and contact collection.
+    let routeBHandled = false;
+    if (getCurrentRoute(session) === 'B') {
+      const validQuote = getValidCurrentQuote(session);
+      if (!validQuote) {
+        steps.push({ node: 'route_transition', status: 'info', reason: 'QUOTE_EXPIRED_OR_STALE', detail: { from: 'B', to: 'A' } });
+        resetShippingFlow(session);
+      } else {
+        const exactAcceptance = flow.stage === 'WAITING_PRICE_ACCEPTANCE' ? parseExactPriceAcceptance(message) : null;
+        let contactAnalysis: ExpressContactAnalysis;
+        if (exactAcceptance) {
+          contactAnalysis = { fields: { senderName: null, senderPhone: null, receiverName: null, receiverPhone: null }, priceAcceptance: exactAcceptance, shippingUpdateRequested: false, requestQuote: false, stopRequested: false, spamAssessment: { isSpam: false, reason: 'EXACT_FLOW_ACCEPTANCE_COMMAND' } };
+          steps.push({ node: 'price_acceptance', status: 'ok', reason: `EXACT_${exactAcceptance}`, detail: { source: 'BACKEND_RULE', quoteVersion: validQuote.quoteVersion } });
+        } else {
+          const input = { message, history, currentDraft: session.draft, currentQuote: validQuote, quoteHistory: session.quoteHistory.slice(-5), stage: flow.stage, currentContacts: { senderName: session.draft.senderName, senderPhone: session.draft.senderPhone, receiverName: session.draft.receiverName, receiverPhone: session.draft.receiverPhone } };
+          const started = Date.now();
+          const result = await guardedCall(EXPRESS_BASIC_GEMINI_3_SYSTEM, input, EXPRESS_BASIC_GEMINI_3_SCHEMA, modelOptions('GEMINI_3'));
+          try { contactAnalysis = validateContactAnalysis(result.value); }
+          catch (error) { geminiFailureCode = 'GEMINI_INVALID_RESPONSE'; geminiFailureStage = 'GEMINI_3'; throw new ChainError('GEMINI_INVALID_RESPONSE', errorDetail(error)); }
+          spamAssessment = contactAnalysis.spamAssessment;
+          traceCall('gemini_3_contact_extraction', 'GEMINI_3', EXPRESS_BASIC_GEMINI_3_SYSTEM, EXPRESS_BASIC_GEMINI_3_SCHEMA, input, result, contactAnalysis, Date.now() - started, [session.draft.senderName || '', session.draft.receiverName || '', contactAnalysis.fields.senderName || '', contactAnalysis.fields.receiverName || '']);
+          steps.push({ node: 'price_acceptance', status: 'info', reason: contactAnalysis.priceAcceptance, detail: { quoteVersion: validQuote.quoteVersion, stage: flow.stage } });
+        }
+        if (contactAnalysis.shippingUpdateRequested) {
+          resetShippingFlow(session);
+          routeBHandled = false;
+          steps.push({ node: 'route_transition', status: 'ok', reason: 'SHIPPING_UPDATE_REQUESTED', detail: { from: 'B', to: 'A', trigger: 'GEMINI_3' } });
+        } else {
+          if (contactAnalysis.priceAcceptance === 'ACCEPTED' && flow.stage === 'WAITING_PRICE_ACCEPTANCE') {
+            flow.acceptedQuoteVersion = validQuote.quoteVersion;
+            flow.stage = 'COLLECTING_CONTACTS';
+            steps.push({ node: 'price_acceptance', status: 'ok', reason: 'CURRENT_QUOTE_ACCEPTED', detail: { quoteVersion: validQuote.quoteVersion } });
+          } else if (contactAnalysis.priceAcceptance === 'REJECTED') {
+            flow.acceptedQuoteVersion = null;
+            flow.stage = 'WAITING_PRICE_ACCEPTANCE';
+            steps.push({ node: 'price_acceptance', status: 'info', reason: 'CURRENT_QUOTE_REJECTED', detail: { quoteVersion: validQuote.quoteVersion } });
+          }
+          const allowContacts = canCollectContacts(session);
+          const contactUpdate = allowContacts ? applyContacts(session.draft, contactFieldsOnly(contactAnalysis)) : { accepted: {}, rejected: [] as Array<{ field: string; value: string; code: string; reason: string }> };
+          steps.push({ node: 'contact_validation', status: contactUpdate.rejected.length ? 'info' : allowContacts ? 'ok' : 'skip', reason: allowContacts ? 'CONTACT_FIELDS_VALIDATED' : 'PRICE_NOT_ACCEPTED', detail: traceDetail({ allowContactCollection: allowContacts, accepted: contactUpdate.accepted, rejected: contactUpdate.rejected, missing: currentMissingContactFields(session.draft) }, Object.values(contactUpdate.accepted)) as Record<string, unknown> });
+          const finalInput = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, acceptedContacts: contactUpdate.accepted, rejectedContacts: contactUpdate.rejected, missingContactFields: allowContacts ? currentMissingContactFields(session.draft) : [], currentQuote: validQuote, quoteHistory: session.quoteHistory.slice(-5), allowContactCollection: allowContacts };
+          const reply = await callFinalReply('GEMINI_4', EXPRESS_BASIC_GEMINI_4_SYSTEM, EXPRESS_BASIC_GEMINI_4_SCHEMA, finalInput);
+          if (contactAnalysis.stopRequested) { session.status = 'CLOSED'; invalidateFormToken(session, { register: !options.deferTokenRegistry }); steps.push({ node: 'express_session_closed', status: 'info', reason: 'CUSTOMER_REQUESTED_STOP' }); }
+          routeBHandled = true;
+          steps.push({ node: 'express_route', status: 'ok', reason: 'ROUTE_B_COMPLETED', detail: { route: 'B', stage: flow.stage } });
+          return appendHistoryAndResponse(reply || EXPRESS_REPLIES.fallback, 'gemini', 'GEMINI', getCurrentValidation(session), validQuote, 'ROUTE_B_CONTACT_AND_ACCEPTANCE');
+        }
+      }
     }
-    const firstElapsed = Date.now() - firstStarted;
-    const knownPrivateValues = [session.draft.senderName, session.draft.receiverName, analysis.fields.senderName, analysis.fields.receiverName].filter((entry): entry is string => Boolean(entry));
-    steps.push({ node: 'gemini_conversation', status: 'ok', reason: 'UNIFIED_EXTRACTION_AND_PRELIMINARY_REPLY', elapsedMs: firstElapsed, detail: traceDetail({ input: firstInput, systemPrompt: EXPRESS_BASIC_SYSTEM, jsonSchema: EXPRESS_BASIC_SCHEMA, rawOutput: firstCall.detail?.rawOutput ?? JSON.stringify(firstCall.value), parsedOutput: analysis, requestConfig: { model: chatbotAI.gemini.model, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: chatbotAI.gemini.timeoutMs }, tokenUsage: firstCall.detail?.metadata || null, elapsedMs: firstElapsed }, knownPrivateValues) as Record<string, unknown> });
-    steps.push({
-      node: 'json_validation',
-      status: analysis.ignoredFields?.length ? 'info' : 'ok',
-      reason: analysis.ignoredFields?.length ? 'PARTIAL_VALIDATION_IGNORED_LOCAL_FIELDS' : 'CONVERSATION_OUTPUT_SCHEMA_VALID',
-      detail: safeDetail({ fieldsPresent: Object.keys(analysis.fields), unresolvedFields: analysis.unresolvedFields, ignoredFields: analysis.ignoredFields || [] }),
-    });
+
+    // Exact confirmation is handled without an extraction or reply-model call.
+    const confirmation = flow.stage === 'WAITING_SHIPPING_CONFIRMATION' && flow.confirmationVersion === session.draftVersion
+      ? parseExactShippingConfirmation(message) : null;
+    if (confirmation === 'CONFIRMED') {
+      spamAssessment = { isSpam: false, reason: 'EXACT_FLOW_CONFIRMATION_COMMAND' };
+      steps.push({ node: 'shipping_confirmation_rule', status: 'ok', reason: 'EXACT_CUSTOMER_CONFIRMATION', detail: { draftVersion: session.draftVersion, source: 'BACKEND_RULE' } });
+      steps.push({ node: 'shipping_confirmation_result', status: 'ok', reason: 'CONFIRMED', detail: { draftVersion: session.draftVersion } });
+      return await quoteAfterConfirmation();
+    }
+    if (confirmation === 'EDIT_REQUESTED') {
+      resetShippingFlow(session);
+      shippingEditNeedsClarification = true;
+      steps.push({ node: 'shipping_confirmation_rule', status: 'info', reason: 'EXACT_EDIT_REQUEST', detail: { draftVersion: session.draftVersion } });
+    } else if (flow.stage === 'WAITING_SHIPPING_CONFIRMATION' && flow.confirmationVersion === session.draftVersion) {
+      const input = { message, history, currentDraft: session.draft, currentValidation: getCurrentValidation(session), confirmationVersion: flow.confirmationVersion, draftVersion: session.draftVersion };
+      const started = Date.now();
+      const result = await guardedCall(EXPRESS_BASIC_GEMINI_2_5_SYSTEM, input, EXPRESS_BASIC_GEMINI_2_5_SCHEMA, modelOptions('GEMINI_2_5'));
+      const decision = validateShippingConfirmation(result.value);
+      traceCall('gemini_2_5_confirmation', 'GEMINI_2_5', EXPRESS_BASIC_GEMINI_2_5_SYSTEM, EXPRESS_BASIC_GEMINI_2_5_SCHEMA, input, result, decision, Date.now() - started);
+      steps.push({ node: 'shipping_confirmation_result', status: 'info', reason: decision.decision, detail: { confirmationVersion: flow.confirmationVersion, draftVersion: session.draftVersion } });
+      if (decision.decision === 'CONFIRMED' && flow.confirmationVersion === session.draftVersion) {
+        spamAssessment = { isSpam: false, reason: 'GEMINI_CONFIRMATION_DECISION' };
+        return await quoteAfterConfirmation();
+      }
+      if (decision.decision === 'EDIT_REQUESTED') {
+        resetShippingFlow(session);
+        shippingEditNeedsClarification = true;
+        steps.push({ node: 'route_transition', status: 'ok', reason: 'SHIPPING_EDIT_REQUESTED', detail: { from: 'A', to: 'A', trigger: 'GEMINI_2_5' } });
+      }
+    }
+
+    session.lastIntent = undefined;
+    const firstInput = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, currentValidation: getCurrentValidation(session) };
+    steps.push({ node: 'draft_read', status: 'info', reason: 'CURRENT_SHIPPING_DRAFT_SENT_TO_GEMINI_1', detail: traceDetail({ draftVersion: session.draftVersion, currentDraft: session.draft, currentValidation: firstInput.currentValidation }) as Record<string, unknown> });
+    const firstStarted = Date.now();
+    const firstCall = await guardedCall(EXPRESS_BASIC_GEMINI_1_SYSTEM, firstInput, EXPRESS_BASIC_GEMINI_1_SCHEMA, modelOptions('GEMINI_1'));
+    let shippingAnalysis: ExpressShippingAnalysis;
+    try { shippingAnalysis = validateShippingAnalysis(firstCall.value); }
+    catch (error) { geminiFailureCode = 'GEMINI_INVALID_RESPONSE'; geminiFailureStage = 'GEMINI_1'; throw new ChainError('GEMINI_INVALID_RESPONSE', errorDetail(error)); }
+    const analysis = toShippingAnalysis(shippingAnalysis);
+    spamAssessment = shippingAnalysis.spamAssessment;
+    traceCall('gemini_1_shipping_extraction', 'GEMINI_1', EXPRESS_BASIC_GEMINI_1_SYSTEM, EXPRESS_BASIC_GEMINI_1_SCHEMA, firstInput, firstCall, shippingAnalysis, Date.now() - firstStarted, extractedContactValues(firstCall.value));
+    steps.push({ node: 'shipping_validation', status: shippingAnalysis.ignoredFields?.length ? 'info' : 'ok', reason: shippingAnalysis.ignoredFields?.length ? 'PARTIAL_SHIPPING_FIELDS_IGNORED' : 'SHIPPING_SCHEMA_VALID', detail: safeDetail({ ignoredFields: shippingAnalysis.ignoredFields || [], unresolvedFields: shippingAnalysis.unresolvedFields }) });
 
     const extractedDeliveryTime = analysis.fields.deliveryTime;
     let trustedDeliveryTime = false;
     let deliveryTimeIssue: FormValidationIssue | null = null;
     if (extractedDeliveryTime !== null) {
       const currentDeliveryTimeIssue = getCurrentValidation(session).rejected.some((issue) => issue.field === 'deliveryTime');
-      const sameAlreadyValidValue = extractedDeliveryTime === session.draft.deliveryTime
-        && session.validatedDeliveryTime === extractedDeliveryTime
-        && !currentDeliveryTimeIssue;
+      const sameAlreadyValidValue = extractedDeliveryTime === session.draft.deliveryTime && session.validatedDeliveryTime === extractedDeliveryTime && !currentDeliveryTimeIssue;
       if (!sameAlreadyValidValue) {
-        const timeInput = {
-          currentDateTime: formatVietnamCurrentDateTime(receivedAt),
-          timezone: GEMINI_TIME_VALIDATOR_TIMEZONE,
-          deliveryTime: extractedDeliveryTime,
-        } as const;
-        await stillCurrent('BEFORE_TIME_VALIDATION');
-        geminiFailureStage = 'TIME_VALIDATION';
+        const timeInput = { currentDateTime: formatVietnamCurrentDateTime(receivedAt), timezone: GEMINI_TIME_VALIDATOR_TIMEZONE, deliveryTime: extractedDeliveryTime } as const;
+        await stillCurrent('BEFORE_TIME_VALIDATION'); geminiFailureStage = 'TIME_VALIDATION';
         try {
-          const timeCall: ModelCall = async (system, input, schema, callOptions) => {
-            await stillCurrent('BEFORE_TIME_VALIDATION_CALL');
-            geminiCallCount += 1;
-            geminiFailureStage = 'TIME_VALIDATION';
-            const result = await call(system, input, schema, callOptions);
-            addUsage(tokenTotals, result.detail);
-            await stillCurrent('AFTER_TIME_VALIDATION_CALL');
-            return result;
+          const timeCall: ModelCall = async (system, input, schema) => {
+            await stillCurrent('BEFORE_TIME_VALIDATION'); geminiFailureStage = 'TIME_VALIDATION';
+            const result = await call(system, input, schema, modelOptions('TIME_VALIDATION'));
+            addUsage(tokenTotals, result.detail); await stillCurrent('AFTER_TIME_VALIDATION'); return result;
           };
           const timeResult = await validateDeliveryTime(timeInput, timeCall);
-          await stillCurrent('AFTER_TIME_VALIDATION');
-          steps.push({ ...timeResult.trace, detail: traceDetail(timeResult.trace.detail) as Record<string, unknown> });
-          if (timeResult.output.valid) {
-            trustedDeliveryTime = true;
-          } else {
-            deliveryTimeIssue = {
-              field: 'deliveryTime',
-              code: 'DELIVERY_TIME_NEED_CLARIFICATION',
-              message: timeResult.output.reply || 'Thời gian giao nhận chưa rõ; vui lòng hỏi lại khách hàng.',
-            };
-          }
+          await stillCurrent('AFTER_TIME_VALIDATION'); steps.push({ ...timeResult.trace, detail: traceDetail(timeResult.trace.detail) as Record<string, unknown> });
+          if (timeResult.output.valid) trustedDeliveryTime = true;
+          else deliveryTimeIssue = { field: 'deliveryTime', code: 'DELIVERY_TIME_NEED_CLARIFICATION', message: timeResult.output.reply || 'Thời gian giao nhận chưa rõ; vui lòng hỏi lại khách hàng.' };
         } catch (error) {
           if (error instanceof Error && error.message === 'EXPRESS_BASIC_SUPERSEDED') throw error;
           const failure = error instanceof ChainError ? error : new ChainError('GEMINI_ERROR', errorDetail(error));
-          const timeTrace = (failure as ChainError & { timeValidationTrace?: { node: string; status: 'error'; reason: string; elapsedMs: number; detail: Record<string, unknown> } }).timeValidationTrace;
-          if (timeTrace) {
-            const failedUsage = timeTrace.detail.tokenUsage;
-            if (failedUsage && typeof failedUsage === 'object') {
-              addUsage(tokenTotals, { metadata: failedUsage as Record<string, unknown> });
-            }
-            steps.push({ ...timeTrace, detail: traceDetail(timeTrace.detail) as Record<string, unknown> });
-          }
-          geminiFailureCode = failure.code;
-          geminiFailureStage = 'TIME_VALIDATION';
-          throw failure;
+          geminiFailureCode = failure.code; geminiFailureStage = 'TIME_VALIDATION'; throw failure;
         }
-      } else {
-        trustedDeliveryTime = session.validatedDeliveryTime === extractedDeliveryTime;
-      }
+      } else trustedDeliveryTime = session.validatedDeliveryTime === extractedDeliveryTime;
     }
 
     if (session.status === 'CLOSED' && !analysis.stopRequested && hasCustomerFields(analysis)) {
-      session.formSent = false;
-      session.formToken = null;
-      session.draftVersion = 0;
-      session.status = 'ACTIVE';
-      session.draft = createEmptyDraft();
-      session.history = [];
-      session.quoteHistory = [];
-      session.pendingUpdateIssues = [];
-      session.validatedDeliveryTime = undefined;
-      session.quoteDelivery = {};
-      session.opsNotification = undefined;
-      session.lastValidation = undefined;
-      startedNewOrder = true;
+      session.formSent = false; session.formToken = null; session.draftVersion = 0; session.status = 'ACTIVE'; session.draft = createEmptyDraft(); session.history = []; session.quoteHistory = []; session.pendingUpdateIssues = []; session.validatedDeliveryTime = undefined; session.quoteDelivery = {}; session.opsNotification = undefined; session.lastValidation = undefined; session.flow = { stage: 'COLLECTING_SHIPPING', confirmationVersion: null, confirmedShippingVersion: null, acceptedQuoteVersion: null }; startedNewOrder = true;
       steps.push({ node: 'express_session_new_order', status: 'info', reason: 'CUSTOMER_PROVIDED_NEW_REQUEST_AFTER_STOP' });
     }
-
     const beforeDraft = structuredClone(session.draft);
     const beforeValidation = getCurrentValidation(session);
     const draftPatch: Record<string, unknown> = {};
@@ -371,186 +473,103 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
     if (extractedDeliveryTime !== null && !deliveryTimeIssue) draftPatch.deliveryTime = extractedDeliveryTime;
     if (analysis.fields.items !== null) draftPatch.items = analysis.fields.items;
     const addressUpdates: Partial<Record<'pickup' | 'destination', import('../../modules/forms/express/types').ExpressAddressResolutionState>> = {};
+    const provinceModelCall: ModelCall = async (system, input, schema, callOptions) => {
+      await stillCurrent('BEFORE_PROVINCE_EXTRACTION');
+      activeComponent = 'PROVINCE_EXTRACTION';
+      geminiFailureStage = 'PROVINCE_EXTRACTION';
+      try {
+        const result = await call(system, input, schema, callOptions);
+        addUsage(tokenTotals, result.detail);
+        await stillCurrent('AFTER_PROVINCE_EXTRACTION');
+        return result;
+      } catch (error) {
+        if (error instanceof Error && error.message === 'EXPRESS_BASIC_SUPERSEDED') throw error;
+        geminiFailureCode = error instanceof ChainError ? error.code : 'GEMINI_ERROR';
+        throw error;
+      }
+    };
     for (const field of ADDRESS_FIELDS) {
       const rawAddress = analysis.fields[field];
       if (typeof rawAddress !== 'string' || !rawAddress.trim()) continue;
-      const resolution = await resolveExpressBasicAddress(
-        session.draft,
-        field,
-        rawAddress,
-        'CHAT',
-        provinceModelCall,
-        () => stillCurrent(`ADDRESS_${field.toUpperCase()}`).then(() => true),
-        provinceHistory,
-      );
-      await stillCurrent(`AFTER_ADDRESS_${field.toUpperCase()}`);
-      steps.push(...resolution.traceSteps);
-      addressUpdates[field] = resolution.state;
-      if (resolution.valueToSave) draftPatch[field] = resolution.valueToSave;
-      else delete draftPatch[field];
+      const resolution = await resolveExpressBasicAddress(session.draft, field, rawAddress, 'CHAT', provinceModelCall, () => stillCurrent(`ADDRESS_${field.toUpperCase()}`).then(() => true), provinceHistory);
+      await stillCurrent(`AFTER_ADDRESS_${field.toUpperCase()}`); steps.push(...resolution.traceSteps); addressUpdates[field] = resolution.state;
+      if (resolution.valueToSave) draftPatch[field] = resolution.valueToSave; else delete draftPatch[field];
     }
-
     const draftUpdate = updateDraft(session, draftPatch, 'CHAT', addressUpdates, { trustedDeliveryTime });
     clearResolvedPendingUpdateIssues(session, draftUpdate.acceptedFields);
-    const contactUpdate = applyContacts(session.draft as ExpressBasicDraft, analysis.fields);
-    // Keep a stale-quote blocker only when the ignored field is corroborated
-    // by Gemini's targeted UPDATE operation; diagnostics by themselves are
-    // not treated as customer intent.
-    const ignoredRequired = ignoredRequestedPriceUpdates(
-      analysis.ignoredFields || [], firstCall.value, draftUpdate.acceptedFields,
-    );
-    const unresolvedFields = normalizeUnresolved(analysis, draftUpdate.rejectedFields, session.draft as ExpressBasicDraft);
-    rememberPendingUpdateIssues(session, [...draftUpdate.rejectedFields, ...(deliveryTimeIssue ? [deliveryTimeIssue] : []), ...ignoredRequired, ...unresolvedFields], session.draft as ExpressBasicDraft);
+    const ignoredRequired = ignoredRequestedPriceUpdates(shippingAnalysis.ignoredFields || [], firstCall.value, draftUpdate.acceptedFields);
+    const unresolvedFields = normalizeUnresolved(analysis, draftUpdate.rejectedFields, session.draft);
+    rememberPendingUpdateIssues(session, [...draftUpdate.rejectedFields, ...(deliveryTimeIssue ? [deliveryTimeIssue] : []), ...ignoredRequired, ...unresolvedFields], session.draft);
     const rejectedFields = [
-      ...draftUpdate.rejectedFields.map((issue) => ({ field: issue.field, value: analysis.fields[issue.field as keyof ExpressBasicAnalysis['fields']] ?? null, code: issue.code, reason: issue.message })),
+      ...draftUpdate.rejectedFields.map((issue) => ({ field: issue.field, value: null, code: issue.code, reason: issue.message })),
       ...(deliveryTimeIssue ? [{ field: deliveryTimeIssue.field, value: extractedDeliveryTime, code: deliveryTimeIssue.code, reason: deliveryTimeIssue.message }] : []),
-      ...contactUpdate.rejected,
-      ...unresolvedFields,
-      ...ignoredRequired,
+      ...unresolvedFields, ...ignoredRequired,
     ];
-    const acceptedFields = collectAcceptedFields(beforeDraft as ExpressBasicDraft, session.draft as ExpressBasicDraft, analysis.fields, draftUpdate.acceptedFields, draftUpdate.changedFields, contactUpdate.accepted);
+    const acceptedFields = collectAcceptedFields(beforeDraft as ExpressBasicDraft, session.draft, analysis.fields, draftUpdate.acceptedFields, draftUpdate.changedFields, {});
     const fieldsChanged = Object.keys(acceptedFields).length > 0;
-    steps.push({ node: 'draft_validation', status: rejectedFields.length || analysis.ignoredFields?.length ? 'info' : 'ok', reason: rejectedFields.length ? 'PARTIAL_VALIDATION_REQUIRES_CLARIFICATION' : 'PARTIAL_VALIDATION_ACCEPTED_VALID_FIELDS', detail: traceDetail({ acceptedFields, rejectedFields, ignoredFields: analysis.ignoredFields || [], missingRequiredFields: getCurrentValidation(session).rejected.map((issue) => issue.field) }, Object.values(contactUpdate.accepted)) as Record<string, unknown> });
-    if (draftUpdate.changedFields.length || Object.keys(addressUpdates).length) {
-      steps.push({ node: 'draft_update', status: 'ok', reason: draftUpdate.changedFields.length ? 'ACCEPTED_SHIPPING_FIELDS_UPDATED' : 'ADDRESS_RESOLUTION_STATE_UPDATED', detail: traceDetail({ acceptedFields: draftUpdate.acceptedFields, changedFields: draftUpdate.changedFields, rejectedFields: draftUpdate.rejectedFields, versionBefore: draftUpdate.versionBefore, versionAfter: draftUpdate.versionAfter }, Object.values(contactUpdate.accepted)) as Record<string, unknown> });
-    } else if (Object.keys(contactUpdate.accepted).length) {
-      steps.push({ node: 'draft_update', status: 'ok', reason: 'CONTACT_FIELDS_UPDATED_WITHOUT_SHIPPING_VERSION_CHANGE', detail: traceDetail({ acceptedFields: contactUpdate.accepted, draftVersion: session.draftVersion }, Object.values(contactUpdate.accepted)) as Record<string, unknown> });
-    } else {
-      steps.push({ node: 'draft_update', status: 'info', reason: 'NO_DRAFT_FIELDS_CHANGED', detail: { draftVersion: session.draftVersion } });
-    }
-
+    steps.push({ node: 'shipping_validation', status: rejectedFields.length || shippingAnalysis.ignoredFields?.length ? 'info' : 'ok', reason: rejectedFields.length ? 'PARTIAL_VALIDATION_REQUIRES_CLARIFICATION' : 'PARTIAL_VALIDATION_ACCEPTED_VALID_FIELDS', detail: traceDetail({ acceptedFields, rejectedFields, ignoredFields: shippingAnalysis.ignoredFields || [], missingRequiredFields: getCurrentValidation(session).rejected.map((issue) => issue.field) }) as Record<string, unknown> });
+    if (draftUpdate.changedFields.length || Object.keys(addressUpdates).length) steps.push({ node: 'draft_update', status: 'ok', reason: draftUpdate.changedFields.length ? 'ACCEPTED_SHIPPING_FIELDS_UPDATED' : 'ADDRESS_RESOLUTION_STATE_UPDATED', detail: traceDetail({ acceptedFields: draftUpdate.acceptedFields, changedFields: draftUpdate.changedFields, rejectedFields: draftUpdate.rejectedFields, versionBefore: draftUpdate.versionBefore, versionAfter: draftUpdate.versionAfter }) as Record<string, unknown> });
+    if (draftUpdate.changedFields.length || Object.keys(addressUpdates).length) resetShippingFlow(session);
     const validation = getCurrentValidation(session);
     const shippingComplete = validation.status === 'VALID' && validation.rejected.length === 0;
-    const explicitPriceRequest = analysis.requestQuote || isPriceInquiry(message);
-    const missingFields = validation.rejected.map((issue) => issue.field);
-    const missingContactFields = currentMissingContactFields(session.draft as ExpressBasicDraft);
-    steps.push({ node: 'order_completeness', status: shippingComplete ? 'ok' : 'info', reason: shippingComplete ? 'SHIPPING_INFORMATION_COMPLETE' : 'SHIPPING_INFORMATION_INCOMPLETE', detail: safeDetail({ shippingComplete, missingFields, status: validation.status }) });
-    steps.push({ node: 'contact_completeness', status: missingContactFields.length ? 'info' : 'ok', reason: missingContactFields.length ? 'CONTACT_INFORMATION_INCOMPLETE' : 'CONTACT_INFORMATION_COMPLETE', detail: { missingContactFields } });
+    steps.push({ node: 'order_completeness', status: shippingComplete ? 'ok' : 'info', reason: shippingComplete ? 'SHIPPING_INFORMATION_COMPLETE' : 'SHIPPING_INFORMATION_INCOMPLETE', detail: safeDetail({ shippingComplete, missingFields: validation.rejected.map((issue) => issue.field), status: validation.status }) });
+    if (analysis.stopRequested && session.status !== 'CLOSED') { session.status = 'CLOSED'; invalidateFormToken(session, { register: !options.deferTokenRegistry }); steps.push({ node: 'express_session_closed', status: 'info', reason: 'CUSTOMER_REQUESTED_STOP' }); }
 
-    const wasShippingComplete = beforeValidation.status === 'VALID' && beforeValidation.rejected.length === 0;
-    const becameShippingComplete = !wasShippingComplete && shippingComplete;
-    const pricingFieldsChanged = beforeDraft.pickup !== session.draft.pickup
-      || beforeDraft.destination !== session.draft.destination
-      || beforeDraft.deliveryTime !== session.draft.deliveryTime
-      || JSON.stringify(beforeDraft.items) !== JSON.stringify(session.draft.items);
-    let quote: QuoteRecord | null = null;
-    let quoteUpdated = false;
-    const shouldPrice = session.status === 'ACTIVE' && !analysis.stopRequested && shippingComplete
-      && (becameShippingComplete || pricingFieldsChanged || explicitPriceRequest);
-    if (shouldPrice) {
-      const quoteResult = maybeGenerateQuote(session, { source: 'CHAT', versionBefore: draftUpdate.versionBefore });
-      steps.push(...quoteResult.traceSteps);
-      quote = quoteResult.quote;
-      quoteUpdated = quoteResult.created;
-      if (quote) steps.push({ node: 'pricing', status: quote.status === 'SUCCESS' ? 'ok' : quote.status === 'ERROR' ? 'error' : 'info', reason: quoteResult.created ? 'QUOTE_VERSION_UPDATED' : 'CURRENT_QUOTE_REUSED', detail: safeDetail({ quoteVersion: quote.quoteVersion, status: quote.status, created: quoteResult.created, draftVersion: quote.draftVersion }) });
-    } else {
-      steps.push({ node: 'pricing', status: 'skip', reason: !shippingComplete ? 'SHIPPING_INFORMATION_INCOMPLETE' : analysis.stopRequested ? 'STOP_REQUESTED' : 'NO_PRICE_REQUEST_OR_SHIPPING_CHANGE', detail: safeDetail({ requestQuote: explicitPriceRequest, pricingFieldsChanged, becameShippingComplete, shippingComplete }) });
-    }
-
-    if (becameShippingComplete) {
-      const notification = await sendExpressBasicOpsNotification(session, quote, options.opsMessageSender);
-      steps.push({
-        node: 'ops_notification',
-        status: notification.status,
-        reason: notification.reason,
-        detail: safeDetail({
-          mode: notification.mode,
-          orderId: notification.orderId,
-          recipientCount: notification.recipientCount,
-          sentCount: notification.sentCount,
-          failedCount: notification.failedCount,
-          duplicateSuppressed: notification.duplicateSuppressed,
-        }),
-      });
-    }
-
-    if (analysis.stopRequested && session.status !== 'CLOSED') {
-      session.status = 'CLOSED';
-      invalidateFormToken(session, { register: !options.deferTokenRegistry });
-      steps.push({ node: 'express_session_closed', status: 'info', reason: 'CUSTOMER_REQUESTED_STOP' });
-    }
-
-    const stateChanged = fieldsChanged || rejectedFields.length > 0 || quoteUpdated || analysis.stopRequested || shippingComplete !== (beforeValidation.status === 'VALID' && beforeValidation.rejected.length === 0);
-    let reply = analysis.reply.trim();
+    let reply = '';
     let replySource: NonNullable<AITrace['replySource']> = 'GEMINI';
     let source: AITrace['source'] = 'gemini';
-    let finalQuoteContext = buildGeminiQuoteContext(session);
-    const shouldCallFinal = stateChanged || explicitPriceRequest;
-    steps.push({ node: 'gemini_final_response', status: shouldCallFinal ? 'info' : 'skip', reason: shouldCallFinal ? 'BACKEND_RESULT_REQUIRES_FINAL_RESPONSE' : 'NO_BACKEND_STATE_CHANGE_USE_PRELIMINARY_REPLY', detail: safeDetail({ stateChanged, requestQuote: explicitPriceRequest, quoteUpdated }) });
-    if (shouldCallFinal) {
-      const finalInput = {
-        message,
-        history,
-        businessKnowledge: getExpressBasicBusinessKnowledge(),
-        currentDraft: session.draft,
-        acceptedFields,
-        rejectedFields,
-        missingFields,
-        shippingComplete,
-        missingContactFields,
-        currentQuote: finalQuoteContext.currentQuote,
-        quoteHistory: finalQuoteContext.quoteHistory,
-        quoteUpdated,
-      };
-      const finalStarted = Date.now();
-      const finalCall = await guardedCall(EXPRESS_BASIC_FINAL_SYSTEM, finalInput, EXPRESS_BASIC_FINAL_SCHEMA, ThinkingLevel.MINIMAL);
-      let final;
-      try {
-        final = validateFinalResponse(finalCall.value);
-      } catch (error) {
-        geminiFailureCode = 'GEMINI_INVALID_RESPONSE';
-        geminiFailureStage = 'FINAL_RESPONSE_VALIDATION';
-        throw new ChainError('GEMINI_INVALID_RESPONSE', errorDetail(error));
-      }
-      const elapsedMs = Date.now() - finalStarted;
-      reply = final.reply;
-      replySource = 'GEMINI';
-      source = 'gemini';
-      steps.push({ node: 'gemini_final_response', status: 'ok', reason: 'FINAL_REPLY_FROM_BACKEND_RESULTS', elapsedMs, detail: traceDetail({ input: finalInput, systemPrompt: EXPRESS_BASIC_FINAL_SYSTEM, jsonSchema: EXPRESS_BASIC_FINAL_SCHEMA, rawOutput: finalCall.detail?.rawOutput ?? JSON.stringify(finalCall.value), parsedOutput: final, requestConfig: { model: chatbotAI.gemini.model, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: chatbotAI.gemini.timeoutMs }, tokenUsage: finalCall.detail?.metadata || null, elapsedMs }, [...knownPrivateValues, ...Object.values(contactUpdate.accepted)]) as Record<string, unknown> });
+    let quote: QuoteRecord | null = null;
+    if (analysis.stopRequested) {
+      const input = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, acceptedFields, rejectedFields, missingFields: validation.rejected.map((issue) => issue.field), shippingComplete, currentQuote: null, quoteHistory: session.quoteHistory.slice(-5) };
+      reply = await callFinalReply('GEMINI_2', EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_2_SCHEMA, input);
+    } else if (shippingComplete && flow.confirmedShippingVersion === session.draftVersion && analysis.requestQuote) {
+      const quoteResult = maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: session.quoteHistory.at(-1)?.draftVersion !== session.draftVersion });
+      steps.push(...quoteResult.traceSteps); quote = quoteResult.quote;
+      if (quote?.status === 'SUCCESS') { reply = [quote.reply, '', 'Anh/chị có đồng ý với mức giá trên không ạ?', '1. Đồng ý', '2. Không đồng ý'].join('\n'); deliveryTransition = { type: 'QUOTE', draftVersion: session.draftVersion, quoteVersion: quote.quoteVersion }; }
+      else reply = quote?.reply || EXPRESS_REPLIES.fallback;
+      replySource = 'RULE_BASE'; source = quote?.status === 'ERROR' ? 'error' : 'rule';
+      steps.push({ node: 'pricing', status: quote?.status === 'SUCCESS' ? 'ok' : 'info', reason: 'EXPLICIT_REQUOTE_AFTER_CONFIRMATION', detail: { quoteVersion: quote?.quoteVersion ?? null, quoteStatus: quote?.status ?? null } });
+    } else if (shippingComplete && shippingEditNeedsClarification && !draftUpdate.changedFields.length && !Object.keys(addressUpdates).length) {
+      const quoteContext = buildGeminiQuoteContext(session);
+      const input = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, acceptedFields, rejectedFields, missingFields: [], shippingComplete: true, currentQuote: quoteContext.currentQuote, quoteHistory: quoteContext.quoteHistory, requestQuote: false, stopRequested: false, clarificationNeeded: 'CUSTOMER_REQUESTED_SHIPPING_EDIT_WITHOUT_DETAILS' };
+      steps.push({ node: 'gemini_2_shipping_reply', status: 'info', reason: 'SHIPPING_EDIT_NEEDS_DETAILS', detail: { route: 'A', draftVersion: session.draftVersion } });
+      reply = await callFinalReply('GEMINI_2', EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_2_SCHEMA, input);
+    } else if (shippingComplete && flow.stage === 'WAITING_SHIPPING_CONFIRMATION' && flow.confirmationVersion === session.draftVersion && !draftUpdate.changedFields.length && !Object.keys(addressUpdates).length) {
+      const quoteContext = buildGeminiQuoteContext(session);
+      const input = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, acceptedFields, rejectedFields, missingFields: [], shippingComplete: true, currentQuote: quoteContext.currentQuote, quoteHistory: quoteContext.quoteHistory, requestQuote: false, stopRequested: false, clarificationNeeded: 'SHIPPING_CONFIRMATION_UNCLEAR' };
+      steps.push({ node: 'gemini_2_shipping_reply', status: 'info', reason: 'SHIPPING_CONFIRMATION_NEEDS_CLARIFICATION', detail: { route: 'A', draftVersion: session.draftVersion } });
+      reply = await callFinalReply('GEMINI_2', EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_2_SCHEMA, input);
+    } else if (shippingComplete) {
+      reply = formatShippingConfirmation(session.draft);
+      deliveryTransition = { type: 'SHIPPING_CONFIRMATION', draftVersion: session.draftVersion };
+      replySource = 'RULE_BASE'; source = 'rule';
+      steps.push({ node: 'shipping_confirmation_required', status: 'ok', reason: 'SHIPPING_COMPLETE_WAITING_CONFIRMATION', detail: { route: 'A', draftVersion: session.draftVersion } });
+    } else {
+      const quoteContext = buildGeminiQuoteContext(session);
+      const input = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, acceptedFields, rejectedFields, missingFields: validation.rejected.map((issue) => issue.field), shippingComplete, currentQuote: quoteContext.currentQuote, quoteHistory: quoteContext.quoteHistory, requestQuote: analysis.requestQuote, stopRequested: false };
+      steps.push({ node: 'gemini_2_shipping_reply', status: 'info', reason: 'SHIPPING_INCOMPLETE_OR_REQUIRES_CLARIFICATION', detail: { route: 'A', missingFields: validation.rejected.map((issue) => issue.field) } });
+      reply = await callFinalReply('GEMINI_2', EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_2_SCHEMA, input);
     }
-
-    if (analysis.stopRequested && !reply) reply = EXPRESS_REPLIES.closing;
-    if (!reply) reply = EXPRESS_REPLIES.fallback;
-    const conversationReply = reply.trim();
-    const mayRepeatCurrentQuote = explicitPriceRequest && shippingComplete && rejectedFields.length === 0;
-    const quoteReply = quote && (quoteUpdated || mayRepeatCurrentQuote) ? quote.reply.trim() : '';
-    reply = [quoteReply, conversationReply].filter(Boolean).join('\n\n');
-    steps.push({
-      node: 'reply_composition',
-      status: 'ok',
-      reason: quoteReply && conversationReply ? 'AUTOMATIC_QUOTE_AND_GEMINI_REPLY' : quoteReply ? 'QUOTE_REPLY_ONLY' : 'GEMINI_REPLY_ONLY',
-      detail: safeDetail({ quoteVersion: quote?.quoteVersion ?? null, quoteUpdated, quoteIncluded: Boolean(quoteReply), geminiReplyIncluded: Boolean(conversationReply) }),
-    });
-    if (quoteReply && conversationReply) replySource = 'RULE_BASE_AND_GEMINI';
-    else if (quoteReply) replySource = 'RULE_BASE';
-    session.lastIntent = undefined;
+    if (!reply) reply = analysis.stopRequested ? EXPRESS_REPLIES.closing : EXPRESS_REPLIES.fallback;
     session.lastValidation = validation;
-    session.history.push({ role: 'user', content: message }, { role: 'model', content: reply });
-    if (session.history.length > 40) session.history.splice(0, session.history.length - 40);
-    session.updatedAt = Date.now();
-    steps.push({ node: 'session_update', status: 'ok', reason: 'EXPRESS_BASIC_SESSION_UPDATED', detail: { formSent: session.formSent, closed: session.status === 'CLOSED', draftVersion: session.draftVersion } });
-    steps.push({ node: 'rule_base_reply', status: quoteReply ? 'ok' : 'info', reason: quoteReply ? 'BACKEND_QUOTE_COMPOSED_WITH_CONVERSATION_REPLY' : shouldCallFinal ? 'FINAL_GEMINI_REPLY_USED' : 'PRELIMINARY_GEMINI_REPLY_USED', detail: safeDetail({ architecture: 'EXPRESS_BASIC', quoteReply: redactFormToken(quoteReply), conversationReply: redactFormToken(conversationReply), replySource }) });
+    steps.push({ node: 'route_transition', status: 'info', reason: deliveryTransition?.type === 'SHIPPING_CONFIRMATION' ? 'WAITING_FOR_SHIPPING_CONFIRMATION_DELIVERY_ACK' : deliveryTransition?.type === 'QUOTE' ? 'WAITING_FOR_QUOTE_DELIVERY_ACK' : 'ROUTE_A_REMAINS_ACTIVE', detail: { route: getCurrentRoute(session), stage: flow.stage, deliveryTransition: deliveryTransition?.type ?? null } });
+    steps.push({ node: 'rule_base_reply', status: replySource === 'RULE_BASE' ? 'ok' : 'info', reason: replySource === 'RULE_BASE' ? 'BACKEND_FIXED_REPLY' : 'GEMINI_2_REPLY', detail: safeDetail({ architecture: 'EXPRESS_BASIC', replySource, reply: redactFormToken(reply) }) });
     await stillCurrent('BEFORE_SESSION_RESULT');
-    return response(session, reply, startedAt, steps, source, replySource, validation, undefined, metrics(tokenTotals), quote, analysis.spamAssessment, startedNewOrder);
+    return appendHistoryAndResponse(reply, source, replySource, validation, quote, undefined);
   } catch (error) {
     if (error instanceof Error && error.message === 'EXPRESS_BASIC_SUPERSEDED') {
-      return { architecture: 'EXPRESS_BASIC', intent: null, reply: '', formPath: null, formSent: session.formSent, closed: session.status === 'CLOSED', suppressed: true, draft: session.draft, draftVersion: session.draftVersion, aiTrace: makeTrace(startedAt, '', steps, 'rule', 'RULE_BASE', 'HUMAN_HANDOVER_SUPERSEDED', metrics(tokenTotals)) };
+      return { architecture: 'EXPRESS_BASIC', intent: null, reply: '', formPath: null, formSent: session.formSent, closed: session.status === 'CLOSED', suppressed: true, draft: session.draft, draftVersion: session.draftVersion, aiTrace: makeTrace(startedAt, '', steps, 'rule', 'RULE_BASE', 'HUMAN_HANDOVER_SUPERSEDED', metrics(tokenTotals)), route: getCurrentRoute(session), stage: ensureFlow(session).stage };
     }
     const errorCode = geminiFailureCode || (error instanceof ChainError ? error.code : error instanceof Error && error.message.startsWith('EXPRESS_BASIC_') ? error.message : 'GEMINI_ERROR');
-    const elapsedMs = Date.now() - startedAt;
     const structuredError = error instanceof ChainError ? { code: error.code, detail: error.detail } : errorDetail(error);
-    const failedFinalCall = geminiFailureStage === 'FINAL_RESPONSE_VALIDATION' || (geminiCallCount >= 2 && !geminiFailureStage.startsWith('ADDRESS_') && geminiFailureStage !== 'TIME_VALIDATION');
-    if (geminiFailureStage !== 'TIME_VALIDATION') {
-      steps.push({ node: failedFinalCall ? 'gemini_final_response' : 'gemini_conversation', status: 'error', reason: errorCode, elapsedMs, detail: safeDetail({ callStage: geminiFailureStage, callCount: geminiCallCount, systemPrompt: failedFinalCall ? EXPRESS_BASIC_FINAL_SYSTEM : EXPRESS_BASIC_SYSTEM, requestConfig: { model: chatbotAI.gemini.model, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: chatbotAI.gemini.timeoutMs }, errorCode, error: structuredError }) });
-    }
-    if (geminiFailureCode) {
-      steps.push({ node: 'gemini_failure', status: 'error', reason: geminiFailureCode, detail: { callStage: geminiFailureStage, callCount: geminiCallCount } });
+    steps.push({ node: geminiFailureStage, status: 'error', reason: errorCode, detail: safeDetail({ component: geminiFailureStage, requestConfig: { model: chatbotAI.gemini.model, thinkingLevel: ThinkingLevel.MINIMAL, timeoutMs: chatbotAI.gemini.timeoutMs }, errorCode, error: structuredError }) });
+    if (geminiFailureCode || error instanceof ChainError) {
+      steps.push({ node: 'gemini_failure', status: 'error', reason: errorCode, detail: { component: geminiFailureStage } });
       session.updatedAt = Date.now();
-      return { ...response(session, '', startedAt, steps, 'error', 'RULE_BASE', undefined, geminiFailureCode, metrics(tokenTotals)), geminiFailureCode };
+      return { ...response(session, '', startedAt, steps, 'error', 'RULE_BASE', undefined, errorCode, metrics(tokenTotals)), geminiFailureCode: errorCode };
     }
-    const fallback = EXPRESS_REPLIES.fallback;
-    session.history.push({ role: 'user', content: message }, { role: 'model', content: fallback });
+    session.history.push({ role: 'user', content: message }, { role: 'model', content: EXPRESS_REPLIES.fallback });
     session.updatedAt = Date.now();
-    return response(session, fallback, startedAt, steps, 'error', 'RULE_FALLBACK', undefined, errorCode, metrics(tokenTotals));
+    return response(session, EXPRESS_REPLIES.fallback, startedAt, steps, 'error', 'RULE_FALLBACK', undefined, errorCode, metrics(tokenTotals));
   }
 }

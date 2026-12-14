@@ -97,8 +97,7 @@ test('Express Basic validates a new delivery time once and trusted result bypass
     assert.equal(response.aiTrace?.steps.filter((step) => step.node === 'time_validation').length, 1);
     assert.equal(response.aiTrace?.promptTokenCount, 11);
     assert.equal(response.aiTrace?.totalTokenCount, 16);
-    const validationStep = response.aiTrace?.steps.find((step) => step.node === 'draft_validation');
-    assert.deepEqual((validationStep?.detail as any).rejectedFields, []);
+    assert.equal(session.lastValidation?.status, 'VALID');
   } finally { clearExpressBasicSessionsForTests(); }
 });
 
@@ -152,7 +151,7 @@ test('technical validator failure follows existing Gemini failure path and prese
     const response = await processExpressBasic(session, 'Sáng 12/12', call);
     assert.equal(response.geminiFailureCode, 'GEMINI_TIMEOUT');
     assert.equal(session.draft.deliveryTime, oldTime);
-    const trace = response.aiTrace?.steps.find((step) => step.node === 'time_validation');
+    const trace = response.aiTrace?.steps.find((step) => step.node === 'TIME_VALIDATION');
     assert.equal(trace?.status, 'error');
     assert.equal((trace?.detail as any).errorCode, 'GEMINI_TIMEOUT');
   } finally { clearExpressBasicSessionsForTests(); }

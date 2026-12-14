@@ -1,5 +1,5 @@
 import type { FormValidationIssue, WeightUnit } from '../../modules/forms/express/types';
-import type { ExpressBasicAnalysis } from './types';
+import type { ExpressBasicAnalysis, ExpressContactAnalysis, ExpressShippingAnalysis, PriceAcceptance, ShippingConfirmationDecision } from './types';
 
 type JsonRecord = Record<string, unknown>;
 export type IgnoredGeminiField = Pick<FormValidationIssue, 'field' | 'code' | 'message'>;
@@ -218,4 +218,62 @@ export function validateConversationAnalysis(value: unknown): ExpressBasicAnalys
 export function validateFinalResponse(value: unknown): { reply: string } {
   if (!isRecord(value) || typeof value.reply !== 'string' || value.reply.length > 2_000) throw new Error('EXPRESS_BASIC_INVALID_FINAL_RESPONSE');
   return { reply: value.reply.trim() };
+}
+
+export function validateShippingAnalysis(value: unknown): ExpressShippingAnalysis {
+  if (!isRecord(value)) throw new Error('EXPRESS_BASIC_RESULT_NOT_OBJECT');
+  const fields = isRecord(value.fields) ? value.fields : {};
+  const allowedFields = ['pickup', 'destination', 'items', 'deliveryTime', 'notes'];
+  const ignored: IgnoredGeminiField[] = [];
+  ignoreUnknownKeys(value, ['fields', 'unresolvedFields', 'requestQuote', 'stopRequested', 'spamAssessment'], '', ignored);
+  ignoreUnknownKeys(fields, allowedFields, 'fields', ignored);
+  const normalized = validateConversationAnalysis({
+    ...value,
+    fields: { pickup: null, destination: null, items: null, deliveryTime: null, notes: null,
+      senderName: null, senderPhone: null, receiverName: null, receiverPhone: null,
+      ...Object.fromEntries(allowedFields.filter((key) => key in fields).map((key) => [key, fields[key]])),
+    },
+    reply: '',
+  });
+  const priorIgnored = normalized.ignoredFields || [];
+  const ignoredFields = [...ignored, ...priorIgnored.filter((item) => !['fields.senderName', 'fields.senderPhone', 'fields.receiverName', 'fields.receiverPhone'].includes(item.field))];
+  return {
+    fields: { pickup: normalized.fields.pickup, destination: normalized.fields.destination, items: normalized.fields.items, deliveryTime: normalized.fields.deliveryTime, notes: normalized.fields.notes },
+    unresolvedFields: normalized.unresolvedFields,
+    requestQuote: normalized.requestQuote,
+    stopRequested: normalized.stopRequested,
+    spamAssessment: normalized.spamAssessment,
+    ...(ignoredFields.length ? { ignoredFields } : {}),
+  };
+}
+
+export function validateContactAnalysis(value: unknown): ExpressContactAnalysis {
+  if (!isRecord(value)) throw new Error('EXPRESS_BASIC_RESULT_NOT_OBJECT');
+  const fields = isRecord(value.fields) ? value.fields : {};
+  const contactKeys = ['senderName', 'senderPhone', 'receiverName', 'receiverPhone'] as const;
+  const ignored: IgnoredGeminiField[] = [];
+  ignoreUnknownKeys(value, ['fields', 'priceAcceptance', 'shippingUpdateRequested', 'requestQuote', 'stopRequested', 'spamAssessment'], '', ignored);
+  ignoreUnknownKeys(fields, contactKeys, 'fields', ignored);
+  const contactFields = Object.fromEntries(contactKeys.map((key) => [key, nullableText(fields[key], `fields.${key}`, ignored)])) as ExpressContactAnalysis['fields'];
+  const rawAcceptance = value.priceAcceptance;
+  const priceAcceptance: PriceAcceptance = rawAcceptance === 'ACCEPTED' || rawAcceptance === 'REJECTED' ? rawAcceptance : 'NONE';
+  if (rawAcceptance !== undefined && !['ACCEPTED', 'REJECTED', 'NONE'].includes(String(rawAcceptance))) ignore(ignored, 'priceAcceptance', 'INVALID_ENUM');
+  const bool = (key: 'shippingUpdateRequested' | 'requestQuote' | 'stopRequested') => {
+    const v = value[key];
+    if (v === undefined || v === null) return false;
+    if (typeof v !== 'boolean') { ignore(ignored, key, 'INVALID_BOOLEAN'); return false; }
+    return v;
+  };
+  const spam = isRecord(value.spamAssessment) ? value.spamAssessment : {};
+  const isSpam = typeof spam.isSpam === 'boolean' ? spam.isSpam : false;
+  if (spam.isSpam !== undefined && typeof spam.isSpam !== 'boolean') ignore(ignored, 'spamAssessment.isSpam', 'INVALID_BOOLEAN');
+  const reason = typeof spam.reason === 'string' && spam.reason.length <= 300 ? spam.reason.trim() : '';
+  if (spam.reason !== undefined && (typeof spam.reason !== 'string' || spam.reason.length > 300)) ignore(ignored, 'spamAssessment.reason', 'INVALID_TEXT');
+  ignoreUnknownKeys(spam, ['isSpam', 'reason'], 'spamAssessment', ignored);
+  return { fields: contactFields, priceAcceptance, shippingUpdateRequested: bool('shippingUpdateRequested'), requestQuote: bool('requestQuote'), stopRequested: bool('stopRequested'), spamAssessment: { isSpam, reason }, ...(ignored.length ? { ignoredFields: ignored } : {}) };
+}
+
+export function validateShippingConfirmation(value: unknown): { decision: ShippingConfirmationDecision } {
+  if (!isRecord(value) || !['CONFIRMED', 'EDIT_REQUESTED', 'UNCLEAR'].includes(String(value.decision))) return { decision: 'UNCLEAR' };
+  return { decision: value.decision as ShippingConfirmationDecision };
 }
