@@ -5,6 +5,7 @@ import { generateTrackingCode } from '../../chatbot/extraction/express';
 import { supplierState } from './state';
 import { databaseState } from '../../database/connection';
 import { listOpsAccounts, registerOpsAccount, removeOpsAccount } from './ops-registration';
+import { listSupplierAccounts, registerSupplierAccount, removeSupplierAccount } from './supplier-registration';
 
 export const router = Router();
 
@@ -26,6 +27,28 @@ router.get('/api/ops/list', async (_req: Request, res: Response) => {
     console.error('[API /api/ops/list] DB read error:', err?.message || err);
     return res.status(databaseState.dbPool ? 500 : 503).json({
       error: 'Không tải được danh sách DCE Ops từ PostgreSQL.',
+    });
+  }
+});
+
+router.post('/api/supplier/register', async (req: Request, res: Response) => {
+  try {
+    const result = await registerSupplierAccount(req.body || {}, { database: databaseState, supplier: supplierState });
+    return res.status(result.status).json(result.body);
+  } catch (err: any) {
+    console.error('[API /api/supplier/register] DB save error:', err?.message || err);
+    return res.status(500).json({ error: 'Không lưu được tài khoản Supplier vào PostgreSQL.' });
+  }
+});
+
+router.get('/api/supplier/list', async (_req: Request, res: Response) => {
+  try {
+    const supplierAccounts = await listSupplierAccounts(databaseState);
+    return res.json({ supplierAccounts });
+  } catch (err: any) {
+    console.error('[API /api/supplier/list] DB read error:', err?.message || err);
+    return res.status(databaseState.dbPool ? 500 : 503).json({
+      error: 'Không tải được danh sách Supplier từ PostgreSQL.',
     });
   }
 });
@@ -95,7 +118,6 @@ router.post('/api/config/routing', async (req: Request, res: Response) => {
     if (nextPhone && !/^(?:0\d{9}|\+?84\d{9,10})$/.test(nextPhone.replace(/[\s.-]/g, ''))) {
       return res.status(400).json({ error: 'Số Supplier không đúng định dạng. Hãy nhập số điện thoại Việt Nam.' });
     }
-    if (nextPhone !== supplierState.defaultSupplierPhone) supplierState.defaultSupplierUserId = '';
     supplierState.defaultSupplierPhone = nextPhone;
   }
 
@@ -105,7 +127,6 @@ router.post('/api/config/routing', async (req: Request, res: Response) => {
         ['dce_ops_phone', supplierState.dceOpsPhone],
         ['default_supplier_name', supplierState.defaultSupplierName],
         ['default_supplier_phone', supplierState.defaultSupplierPhone],
-        ['default_supplier_user_id', supplierState.defaultSupplierUserId],
       ];
       for (const [key, value] of pairs) {
         await databaseState.dbPool.query(
@@ -151,36 +172,16 @@ router.post('/api/config/routing/remove-role', async (req: Request, res: Respons
     }
   }
 
-  const settings = [['default_supplier_name', ''], ['default_supplier_phone', ''], ['default_supplier_user_id', '']];
-
-  if (!databaseState.dbPool) {
-    return res.status(503).json({ error: 'PostgreSQL chưa kết nối; chưa gỡ vai trò để tránh báo thành công nhưng không lưu được.' });
-  }
-
-  const client = await databaseState.dbPool.connect();
   try {
-    await client.query('BEGIN');
-    for (const [key, value] of settings) {
-      await client.query(
-        `INSERT INTO bot_settings (key, value, updated_at) VALUES ($1, $2, NOW())
-         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-        [key, value]
-      );
-    }
-    await client.query('COMMIT');
+    const result = await removeSupplierAccount(req.body?.userId, {
+      database: databaseState,
+      supplier: supplierState,
+    });
+    return res.status(result.status).json(result.body);
   } catch (err: any) {
-    await client.query('ROLLBACK').catch(() => {});
-    console.error('[API /api/config/routing/remove-role] DB save error:', err?.message);
-    return res.status(500).json({ error: 'Không lưu được thay đổi vào PostgreSQL; vai trò chưa bị gỡ.' });
-  } finally {
-    client.release();
+    console.error('[API /api/config/routing/remove-role] Supplier DB delete error:', err?.message || err);
+    return res.status(500).json({ error: 'Không xóa được UID Supplier khỏi PostgreSQL.' });
   }
-
-  supplierState.defaultSupplierName = '';
-  supplierState.defaultSupplierPhone = '';
-  supplierState.defaultSupplierUserId = '';
-
-  return res.json({ success: true, role, message: 'Đã gỡ vai trò Supplier và hủy liên kết Zalo.' });
 });
 
 router.post('/api/ops/bind', async (req: Request, res: Response) => {

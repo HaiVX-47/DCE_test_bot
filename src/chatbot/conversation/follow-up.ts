@@ -9,6 +9,8 @@ import { isValidVNPhone } from '../extraction/express';
 import { getHumanPauseUntil } from './handover/pause';
 import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking';
 import { hasActiveTestSessionForAliases } from './test-session';
+import { databaseState } from '../../database/connection';
+import { findRegisteredStaffIds } from '../../modules/supplier/supplier-registration';
 
 export function startIdleFollowUp() {
 setInterval(async () => {
@@ -16,8 +18,26 @@ setInterval(async () => {
   const IDLE_MS = 5 * 60 * 1000;
   const MAX_AGE_MS = 30 * 60 * 1000;
 
+  const linkedIdsBySession = new Map(
+    [...zaloUserSessions.keys()].map((uid) => [uid, [...new Set([uid, ...getLinkedZaloIds(uid)])]]),
+  );
+  const sessionIds = [...new Set([...linkedIdsBySession.values()].flat())];
+  let registeredStaffIds: Set<string>;
+  try {
+    registeredStaffIds = await findRegisteredStaffIds(databaseState, sessionIds);
+  } catch (error: any) {
+    console.error(`[STAFF_ROLE_LOOKUP_FAILED] follow_up=skipped error=${error?.message || error}`);
+    return;
+  }
+  const compatibilityStaffIds = new Set(
+    [supplierState.dceOpsUserId, supplierState.defaultSupplierUserId]
+      .map((id) => String(id || '').trim())
+      .filter(Boolean),
+  );
+
   for (const [uid, sess] of zaloUserSessions.entries()) {
-    if (uid === supplierState.dceOpsUserId || uid === supplierState.defaultSupplierUserId) continue;
+    const relatedIds = linkedIdsBySession.get(uid) || [uid];
+    if (relatedIds.some((id) => registeredStaffIds.has(id) || compatibilityStaffIds.has(id))) continue;
     if (hasActiveTestSessionForAliases([...new Set([uid, ...getLinkedZaloIds(uid)])])) continue;
     if (sess.isPaused || sess.idleFollowUpSent || sess.currentInfo?.isComplete) continue;
     const pauseUntil = await getHumanPauseUntil(getLinkedZaloIds(uid));

@@ -75,6 +75,11 @@ interface OpsAccount {
   createdAt: string;
 }
 
+interface SupplierAccount {
+  userId: string;
+  createdAt: string;
+}
+
 interface ZaloStatusModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -91,17 +96,15 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<ZaloStatusData | null>(null);
   const [opsPhoneInput, setOpsPhoneInput] = useState('0934691766');
-  const [supplierNameInput, setSupplierNameInput] = useState('Dichung Express');
-  const [supplierPhoneInput, setSupplierPhoneInput] = useState('0906106066');
   const [isSavingRouting, setIsSavingRouting] = useState(false);
-  const [showAddRoutingRole, setShowAddRoutingRole] = useState(false);
-  const [routingRoleInput, setRoutingRoleInput] = useState<'ops' | 'supplier'>('ops');
-  const [routingPhoneInput, setRoutingPhoneInput] = useState('');
-  const [routingNameInput, setRoutingNameInput] = useState('');
   const [showAddOps, setShowAddOps] = useState(false);
   const [opsRegistrationUserId, setOpsRegistrationUserId] = useState('');
   const [opsAccounts, setOpsAccounts] = useState<OpsAccount[]>([]);
   const [opsAccountsError, setOpsAccountsError] = useState<string | null>(null);
+  const [showAddSupplier, setShowAddSupplier] = useState(false);
+  const [supplierRegistrationUserId, setSupplierRegistrationUserId] = useState('');
+  const [supplierAccounts, setSupplierAccounts] = useState<SupplierAccount[]>([]);
+  const [supplierAccountsError, setSupplierAccountsError] = useState<string | null>(null);
   const [bankIdInput, setBankIdInput] = useState('MB');
   const [accountNoInput, setAccountNoInput] = useState('0934691766');
   const [accountNameInput, setAccountNameInput] = useState('DI CHUNG EXPRESS');
@@ -131,8 +134,6 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
       setData(json);
       if (json.routing) {
         setOpsPhoneInput(json.routing.opsPhone ?? '0934691766');
-        setSupplierNameInput(json.routing.supplierName || 'Dichung Express');
-        setSupplierPhoneInput(json.routing.supplierPhone ?? '0906106066');
         if (onRoutingUpdate) onRoutingUpdate(json.routing);
       } else if (json.ops?.phone) {
         setOpsPhoneInput(json.ops.phone);
@@ -193,13 +194,11 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           opsPhone: opsPhoneInput.trim(),
-          supplierName: supplierNameInput.trim(),
-          supplierPhone: supplierPhoneInput.trim(),
         }),
       });
       const json = await res.json();
       if (json.success) {
-        setActionMessage({ text: json.message || 'Đã lưu cấu hình Ops & Nhà cung cấp mặc định!', isError: false });
+        setActionMessage({ text: json.message || 'Đã lưu cấu hình DCE Ops!', isError: false });
         if (onRoutingUpdate) onRoutingUpdate(json);
         await fetchStatus();
       } else {
@@ -207,40 +206,6 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
       }
     } catch (err: any) {
       setActionMessage({ text: `Lỗi kết nối: ${err?.message}`, isError: true });
-    } finally {
-      setIsSavingRouting(false);
-    }
-  };
-
-  const handleAddRoutingRole = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const phone = routingPhoneInput.replace(/[\s.-]/g, '');
-    if (!/^(?:0\d{9}|\+?84\d{9,10})$/.test(phone)) {
-      setActionMessage({ text: 'Số điện thoại chưa đúng định dạng Việt Nam.', isError: true });
-      return;
-    }
-    const existingPhone = routingRoleInput === 'ops' ? data?.routing?.opsPhone : data?.routing?.supplierPhone;
-    if (existingPhone && !window.confirm(`Vai trò này đang dùng số ${existingPhone}. Thay bằng ${phone} và yêu cầu liên kết Zalo lại?`)) return;
-
-    setIsSavingRouting(true);
-    setActionMessage(null);
-    try {
-      const res = await fetch('/api/config/routing', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(routingRoleInput === 'ops'
-          ? { opsPhone: phone }
-          : { supplierPhone: phone, supplierName: routingNameInput.trim() || 'Nhà cung cấp' }),
-      });
-      const result = await res.json();
-      if (!res.ok || !result.success) throw new Error(result.error || 'Không thể thêm đầu mối.');
-      setShowAddRoutingRole(false);
-      setRoutingPhoneInput('');
-      setRoutingNameInput('');
-      await fetchStatus();
-      setActionMessage({ text: `Đã lưu số ${phone} cho vai trò ${routingRoleInput === 'ops' ? 'Ops' : 'Supplier'}. Số này cần nhắn #ops hoặc #supplier trên OA để liên kết Zalo.`, isError: false });
-    } catch (err: any) {
-      setActionMessage({ text: err?.message || 'Không thể thêm đầu mối.', isError: true });
     } finally {
       setIsSavingRouting(false);
     }
@@ -277,12 +242,51 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
     }
   };
 
+  const fetchSupplierAccounts = async () => {
+    const res = await fetch('/api/supplier/list');
+    const result = await res.json();
+    if (!res.ok || !Array.isArray(result?.supplierAccounts)) {
+      throw new Error(result?.error || 'Không tải được danh sách Supplier.');
+    }
+    setSupplierAccounts(result.supplierAccounts);
+    setSupplierAccountsError(null);
+  };
+
+  const handleRegisterSupplier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const userId = supplierRegistrationUserId.trim();
+    if (!/^\d+$/.test(userId)) {
+      setActionMessage({ text: 'Zalo User ID phải là chuỗi chỉ gồm chữ số.', isError: true });
+      return;
+    }
+
+    setIsSavingRouting(true);
+    setActionMessage(null);
+    try {
+      const res = await fetch('/api/supplier/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userId }),
+      });
+      const result = await res.json();
+      if (!res.ok || !result.success) throw new Error(result.error || 'Không thể lưu tài khoản Supplier.');
+      setShowAddSupplier(false);
+      setSupplierRegistrationUserId('');
+      await fetchSupplierAccounts().catch((error: any) => {
+        setSupplierAccountsError(error?.message || 'Đã lưu UID nhưng chưa tải lại được danh sách.');
+      });
+      setActionMessage({ text: result.message || 'Đã lưu tài khoản Supplier.', isError: false });
+    } catch (err: any) {
+      setActionMessage({ text: err?.message || 'Không thể lưu tài khoản Supplier.', isError: true });
+    } finally {
+      setIsSavingRouting(false);
+    }
+  };
+
   const handleRemoveRoutingRole = async (role: 'ops' | 'supplier', userId?: string) => {
-    const roleLabel = role === 'ops' ? `UID Ops ${userId || ''}` : 'Supplier';
-    if (role === 'ops' && !userId) return;
-    const confirmation = role === 'ops'
-      ? `Gỡ UID ${userId} khỏi danh sách DCE Ops?`
-      : 'Gỡ cấu hình và liên kết Zalo của Supplier?';
+    const roleLabel = role === 'ops' ? `UID Ops ${userId || ''}` : `UID Supplier ${userId || ''}`;
+    if (!userId) return;
+    const confirmation = `Gỡ UID ${userId} khỏi danh sách ${role === 'ops' ? 'DCE Ops' : 'Supplier'}?`;
     if (!window.confirm(confirmation)) return;
     setIsSavingRouting(true);
     setActionMessage(null);
@@ -290,7 +294,7 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
       const res = await fetch('/api/config/routing/remove-role', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ role, ...(role === 'ops' ? { userId } : {}) }),
+        body: JSON.stringify({ role, userId }),
       });
       const result = await res.json();
       if (!res.ok || !result.success) throw new Error(result.error || 'Không thể gỡ vai trò.');
@@ -299,6 +303,9 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
           setOpsAccountsError(error?.message || 'Đã gỡ UID nhưng chưa thể tải lại danh sách.');
         });
       } else {
+        await fetchSupplierAccounts().catch((error: any) => {
+          setSupplierAccountsError(error?.message || 'Đã gỡ UID nhưng chưa thể tải lại danh sách.');
+        });
         await fetchStatus();
       }
       setActionMessage({ text: result.message || `Đã gỡ vai trò ${roleLabel}.`, isError: false });
@@ -370,23 +377,20 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
   useEffect(() => {
     if (!isOpen || activeTab !== 'routing') return;
     let active = true;
-    const loadOpsAccounts = async () => {
+    const loadAccounts = async () => {
       try {
-        const res = await fetch('/api/ops/list');
-        const result = await res.json();
-        if (!res.ok || !Array.isArray(result?.opsAccounts)) {
-          throw new Error(result?.error || 'Không tải được danh sách Ops.');
-        }
-        if (active) {
-          setOpsAccounts(result.opsAccounts);
-          setOpsAccountsError(null);
-        }
+        await fetchOpsAccounts();
       } catch (error: any) {
         if (active) setOpsAccountsError(error?.message || 'Không tải được danh sách Ops.');
       }
+      try {
+        await fetchSupplierAccounts();
+      } catch (error: any) {
+        if (active) setSupplierAccountsError(error?.message || 'Không tải được danh sách Supplier.');
+      }
     };
-    void loadOpsAccounts();
-    const timer = window.setInterval(loadOpsAccounts, 5000);
+    void loadAccounts();
+    const timer = window.setInterval(loadAccounts, 5000);
     return () => {
       active = false;
       window.clearInterval(timer);
@@ -580,22 +584,24 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                     {opsAccountsError || 'Chưa có tài khoản Ops. Nhắn #ops từ tài khoản Zalo để đăng ký.'}
                   </div>
                 )}
-                <div className="grid grid-cols-[minmax(100px,0.7fr)_minmax(120px,1.1fr)_minmax(125px,1fr)_minmax(90px,auto)] items-center gap-3 border-t border-slate-200 px-4 py-4 text-xs">
-                  <span className="inline-flex items-center gap-2 font-bold text-slate-800"><Truck className="h-4 w-4 text-blue-600" />Supplier</span>
-                  <div className="min-w-0">
-                    <div className="font-semibold text-slate-900">{data?.routing?.supplierName || 'Chưa cấu hình'}</div>
-                    <div className="font-mono text-slate-700">{data?.routing?.supplierPhone || 'Chưa cấu hình'}</div>
-                    <div className="mt-1 text-[10px] text-slate-500">Nhà cung cấp mặc định / cấp 2</div>
-                  </div>
-                  <div className="min-w-0">
-                    <span className={`inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[10px] font-semibold ${data?.routing?.isSupplierLinked ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'}`}>
-                      <span className={`h-1.5 w-1.5 rounded-full ${data?.routing?.isSupplierLinked ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-                      {data?.routing?.isSupplierLinked ? 'Đã liên kết' : 'Chưa liên kết'}
+                {supplierAccounts.map((account) => (
+                  <div key={`supplier:${account.userId}`} className="grid grid-cols-[minmax(90px,0.7fr)_minmax(150px,1.1fr)_minmax(125px,1fr)_minmax(90px,auto)] items-center gap-3 border-t border-slate-200 px-4 py-4 text-xs">
+                    <span className="inline-flex items-center gap-2 font-bold text-slate-800"><Truck className="h-4 w-4 text-blue-600" />Supplier</span>
+                    <div className="min-w-0">
+                      <div className="truncate font-mono font-semibold text-slate-900" title={account.userId}>{account.userId}</div>
+                      {data?.routing?.supplierUserId === account.userId && <div className="mt-1 text-[10px] text-slate-500">UID chính tương thích với module điều phối cũ</div>}
+                    </div>
+                    <span className="inline-flex w-fit items-center gap-1.5 rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-700">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />Đã đăng ký
                     </span>
-                    {data?.routing?.supplierUserId && <div className="mt-1 truncate font-mono text-[10px] text-slate-500" title={data.routing.supplierUserId}>Zalo ID: {data.routing.supplierUserId}</div>}
+                    <button type="button" disabled={isSavingRouting} onClick={() => handleRemoveRoutingRole('supplier', account.userId)} className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-200 px-2.5 py-2 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40"><Trash2 className="h-3.5 w-3.5" />Gỡ vai trò</button>
                   </div>
-                  <button type="button" disabled={isSavingRouting || !data?.routing?.supplierPhone} onClick={() => handleRemoveRoutingRole('supplier')} className="inline-flex items-center justify-center gap-1 rounded-lg border border-rose-200 px-2.5 py-2 text-[10px] font-semibold text-rose-700 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40"><Trash2 className="h-3.5 w-3.5" />Gỡ vai trò</button>
-                </div>
+                ))}
+                {supplierAccounts.length === 0 && (
+                  <div className="border-t border-slate-200 px-4 py-5 text-center text-xs text-slate-500">
+                    {supplierAccountsError || 'Chưa có tài khoản Supplier. Nhắn #supplier từ tài khoản Zalo để đăng ký.'}
+                  </div>
+                )}
               </div>
 
               <button type="button" onClick={() => setShowAddOps((visible) => !visible)} className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"><Plus className="h-4 w-4" />Add Ops</button>
@@ -610,23 +616,20 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                 </form>
               )}
 
-              <button type="button" onClick={() => { setRoutingRoleInput('supplier'); setShowAddRoutingRole((visible) => !visible); }} className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"><Plus className="h-4 w-4" />Thêm / thay Supplier</button>
+              <button type="button" onClick={() => setShowAddSupplier((visible) => !visible)} className="inline-flex items-center gap-2 rounded-lg border border-blue-200 bg-white px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"><Plus className="h-4 w-4" />Add Supplier</button>
 
-              {showAddRoutingRole && (
-                <form onSubmit={handleAddRoutingRole} className="grid gap-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4 sm:grid-cols-[150px_1fr_1fr_auto] sm:items-end">
-                  <input type="hidden" value="supplier" />
-                  {routingRoleInput === 'supplier' && <label className="space-y-1 text-[11px] font-semibold text-slate-600">Tên Supplier
-                    <input value={routingNameInput} onChange={(e) => setRoutingNameInput(e.target.value)} placeholder="Tên nhà cung cấp" className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800" />
-                  </label>}
-                  <label className="space-y-1 text-[11px] font-semibold text-slate-600">Số điện thoại
-                    <input value={routingPhoneInput} onChange={(e) => setRoutingPhoneInput(e.target.value)} inputMode="tel" required placeholder="Ví dụ: 0901234567" className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800" />
+              {showAddSupplier && (
+                <form onSubmit={handleRegisterSupplier} className="grid gap-3 rounded-xl border border-blue-200 bg-blue-50/50 p-4 sm:grid-cols-[1fr_auto_auto] sm:items-end">
+                  <label className="space-y-1 text-[11px] font-semibold text-slate-600">Zalo User ID
+                    <input value={supplierRegistrationUserId} onChange={(e) => setSupplierRegistrationUserId(e.target.value)} type="text" inputMode="numeric" pattern="[0-9]+" autoComplete="off" required placeholder="Chỉ nhập chữ số" className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-800" />
                   </label>
-                  <button type="submit" disabled={isSavingRouting} className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50">{isSavingRouting ? 'Đang lưu…' : 'Lưu số'}</button>
+                  <button type="submit" disabled={isSavingRouting} className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 disabled:opacity-50">{isSavingRouting ? 'Đang lưu…' : 'Lưu'}</button>
+                  <button type="button" disabled={isSavingRouting} onClick={() => { setShowAddSupplier(false); setSupplierRegistrationUserId(''); }} className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">Hủy</button>
                 </form>
               )}
 
               <div className="rounded-lg border border-blue-100 bg-blue-50/70 p-3 text-[11px] leading-relaxed text-blue-900">
-                Danh sách Ops lưu theo Zalo UID trong PostgreSQL và tự cập nhật mỗi 5 giây khi tab này mở. Người dùng có thể nhắn chính xác <strong>#ops</strong> tới OA để đăng ký. Supplier vẫn dùng cấu hình hiện tại.
+                Danh sách Ops và Supplier lưu theo Zalo UID trong PostgreSQL, tự cập nhật mỗi 5 giây khi tab này mở. Nhân viên có thể nhắn chính xác <strong>#ops</strong> hoặc <strong>#supplier</strong> tới OA để đăng ký. UID trong danh sách chỉ xác nhận vai trò đã đăng ký, không xác nhận API gửi tin thành công.
               </div>
             </section>
           )}
@@ -762,14 +765,14 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                 </div>
               </div>
 
-              {/* Cấu hình Điều phối DCE Ops & Nhà cung cấp mặc định */}
+              {/* Cấu hình số điện thoại hiển thị cho DCE Ops */}
               <form onSubmit={handleSaveRouting} className="p-4 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
                 <div>
                   <h4 className="text-xs font-bold text-slate-900">
-                    Cấu hình Zalo Điều phối (DCE Ops & Nhà cung cấp mặc định)
+                    Cấu hình DCE Ops
                   </h4>
                   <p className="text-[10.5px] text-slate-500">
-                    Khi đơn chưa có giá chuẩn, hệ thống tự động đẩy đơn sang các số Zalo này để báo giá
+                    Số điện thoại này là metadata liên hệ; danh sách tài khoản nhận diện theo Zalo UID ở tab Ops & Supplier.
                   </p>
                 </div>
 
@@ -786,41 +789,10 @@ export const ZaloStatusModal: React.FC<ZaloStatusModalProps> = ({
                       className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
                     />
                   </div>
-                  <div>
-                    <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
-                      Tên Nhà cung cấp mặc định
-                    </label>
-                    <input
-                      type="text"
-                      value={supplierNameInput}
-                      onChange={(e) => setSupplierNameInput(e.target.value)}
-                      placeholder="Dichung Express"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-[10.5px] font-semibold text-slate-600 mb-1">
-                      SĐT Zalo Nhà cung cấp
-                    </label>
-                    <input
-                      type="text"
-                      value={supplierPhoneInput}
-                      onChange={(e) => setSupplierPhoneInput(e.target.value)}
-                      placeholder="0906106066"
-                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500"
-                    />
-                  </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-2 pt-1">
-                  <span className="text-[10.5px] text-slate-500">
-                    NCC: <strong className="text-slate-700">{supplierNameInput}</strong> —{' '}
-                    {data?.routing?.isSupplierLinked ? (
-                      <span className="text-emerald-600 font-semibold">Đã liên kết Zalo OA</span>
-                    ) : (
-                      <span>Nhắn <code className="bg-slate-200 px-1 rounded">#supplier</code> tới OA để kích hoạt</span>
-                    )}
-                  </span>
+                  <span className="text-[10.5px] text-slate-500">Supplier được quản lý riêng theo Zalo UID.</span>
                   <button
                     type="submit"
                     disabled={isSavingRouting}

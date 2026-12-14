@@ -18,6 +18,7 @@ import { asteriskState, inMemoryCallLogs } from '../modules/asterisk/state';
 import { pricingState } from '../modules/pricing/state';
 import { tokenState } from '../modules/zalo/state';
 import { migrateLegacyOpsAccounts } from '../modules/supplier/ops-registration';
+import { migrateLegacySupplierAccounts } from '../modules/supplier/supplier-registration';
 
 export async function initDatabaseAndRestore() {
   if (!databaseState.dbPool) return;
@@ -25,6 +26,7 @@ export async function initDatabaseAndRestore() {
     await databaseState.dbPool.query(fs.readFileSync(path.join(ROOT_DIR, 'src/database/migrations/001_express.sql'), 'utf8'));
     console.log('[Database] PostgreSQL tables (auth, sessions, CRM, shipping_orders) initialized successfully.');
     await migrateLegacyOpsAccounts({ database: databaseState, supplier: supplierState });
+    await migrateLegacySupplierAccounts({ database: databaseState, supplier: supplierState });
 
     // Restore the operator-controlled Zalo live flag before loading tokens.
     const liveSetting = await databaseState.dbPool.query(`SELECT value FROM bot_settings WHERE key = 'zalo_live' LIMIT 1`);
@@ -157,7 +159,7 @@ export async function initDatabaseAndRestore() {
 
     // 6. Restore DCE Ops, Default Supplier, Payment Bank & Asterisk ZNS Configuration from PostgreSQL
     try {
-      const settingsRes = await databaseState.dbPool.query(`SELECT key, value FROM bot_settings WHERE key IN ('dce_ops_phone', 'default_supplier_name', 'default_supplier_phone', 'default_supplier_user_id', 'payment_bank_id', 'payment_account_no', 'payment_account_name', 'zalo_zns_template_id')`);
+      const settingsRes = await databaseState.dbPool.query(`SELECT key, value FROM bot_settings WHERE key IN ('dce_ops_phone', 'default_supplier_name', 'default_supplier_phone', 'payment_bank_id', 'payment_account_no', 'payment_account_name', 'zalo_zns_template_id')`);
       const settingsMap = new Map<string, string>();
       for (const row of settingsRes.rows) {
         settingsMap.set(row.key, row.value ?? '');
@@ -166,7 +168,6 @@ export async function initDatabaseAndRestore() {
       if (settingsMap.has('dce_ops_phone')) supplierState.dceOpsPhone = settingsMap.get('dce_ops_phone') || '';
       if (settingsMap.has('default_supplier_name')) supplierState.defaultSupplierName = settingsMap.get('default_supplier_name') || '';
       if (settingsMap.has('default_supplier_phone')) supplierState.defaultSupplierPhone = settingsMap.get('default_supplier_phone') || '';
-      if (settingsMap.has('default_supplier_user_id')) supplierState.defaultSupplierUserId = settingsMap.get('default_supplier_user_id') || '';
       if (settingsMap.get('payment_bank_id')) paymentState.paymentBankId = settingsMap.get('payment_bank_id')!;
       if (settingsMap.get('payment_account_no')) paymentState.paymentAccountNo = settingsMap.get('payment_account_no')!;
       if (settingsMap.get('payment_account_name')) paymentState.paymentAccountName = settingsMap.get('payment_account_name')!;
@@ -185,15 +186,6 @@ export async function initDatabaseAndRestore() {
           status: r.status,
           createdAt: r.created_at ? new Date(r.created_at).toLocaleString('vi-VN') : '',
         });
-      }
-
-      if (!supplierState.defaultSupplierUserId && supplierState.defaultSupplierPhone) {
-        const tailSup = supplierState.defaultSupplierPhone.replace(/\D/g, '').slice(-9);
-        const supMatch = await databaseState.dbPool.query(`SELECT user_id FROM crm_customers WHERE phone LIKE $1 ORDER BY last_interaction DESC LIMIT 1`, [`%${tailSup}%`]);
-        if (supMatch.rows.length > 0 && supMatch.rows[0].user_id) {
-          supplierState.defaultSupplierUserId = supMatch.rows[0].user_id;
-          console.log(`[Database] Auto-linked Default Supplier Zalo User ID from customer phone match: ${supplierState.defaultSupplierUserId}`);
-        }
       }
 
       console.log(`[Database] Routing Config: Ops=${supplierState.dceOpsPhone} (linked=${!!supplierState.dceOpsUserId}), Supplier=${supplierState.defaultSupplierName} (${supplierState.defaultSupplierPhone}, linked=${!!supplierState.defaultSupplierUserId})`);

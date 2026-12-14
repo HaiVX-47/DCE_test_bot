@@ -9,6 +9,7 @@ import { inMemoryCustomers } from '../src/modules/customer/state';
 import { clearTestSessionsForTests, startTestSession, findTestSession } from '../src/chatbot/conversation/test-session';
 import { clearExpressBasicSessionsForTests } from '../src/chatbot/express-basic/session';
 import { buildGeminiFailureReply } from '../src/chatbot/express-basic/failure-reply';
+import { databaseState } from '../src/database/connection';
 import type { ExpressBasicResponse } from '../src/chatbot/express-basic/types';
 import type { processExpressBasic } from '../src/chatbot/express-basic/service';
 
@@ -24,7 +25,11 @@ test('Production conversation locks on Gemini failure, sends once, and continues
   const user = `gemini-failure-prod-${Date.now()}`;
   const now = new Date().toISOString();
   const originalTestOpen = process.env.ZALO_TEST_OPEN;
+  const originalDbPool = databaseState.dbPool;
   process.env.ZALO_TEST_OPEN = 'false';
+  // A connected database with no staff matches models the normal customer path;
+  // an unavailable database must now fail closed before invoking customer AI.
+  databaseState.dbPool = { query: async () => ({ rows: [] }) } as never;
   inMemoryCustomers.set(user, { user_id: user, name: 'Gemini failure test', phone: '', address: '', avatar: '', order_count: 0, first_interaction: now, last_interaction: now, last_message: '', shipping_info: {} });
   let processCalls = 0;
   const sent: string[] = [];
@@ -60,6 +65,7 @@ test('Production conversation locks on Gemini failure, sends once, and continues
     saveSessionsCache();
     if (originalTestOpen === undefined) delete process.env.ZALO_TEST_OPEN;
     else process.env.ZALO_TEST_OPEN = originalTestOpen;
+    databaseState.dbPool = originalDbPool;
     clearExpressBasicSessionsForTests();
   }
 });

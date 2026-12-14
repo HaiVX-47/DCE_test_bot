@@ -1,5 +1,7 @@
 import { sendSessionLimitNotice, sendPauseNotice, sendChatbotReply } from '../../modules/zalo/messaging/notifications/chatbot';
 import { supplierState } from '../../modules/supplier/state';
+import { findRegisteredStaffIds } from '../../modules/supplier/supplier-registration';
+import { databaseState } from '../../database/connection';
 import { getLinkedZaloIds, linkZaloIds, wasRecentlySentByBot } from '../../modules/zalo/messaging/outbound-tracking';
 import { classifyZaloEvent, normalizeZaloId } from '../../modules/zalo/event-classifier';
 import { handleOAIntervention } from './handover/service';
@@ -218,13 +220,20 @@ export async function handleZaloConversationEvent(
       // A linked Ops/supplier account may send free-form messages that are not
       // commands or a reply to a pending order. Never route those messages into
       // the customer chatbot as if the staff member were a customer.
-      const configuredStaffIds = new Set(
+      let registeredStaffIds: Set<string>;
+      try {
+        registeredStaffIds = await findRegisteredStaffIds(databaseState, allLinkedIds);
+      } catch (error: any) {
+        console.error(`[STAFF_ROLE_LOOKUP_FAILED] user=${userId} action=fail_closed error=${error?.message || error}`);
+        return;
+      }
+      const compatibilityStaffIds = new Set(
         [supplierState.dceOpsUserId, supplierState.defaultSupplierUserId]
           .map((id) => String(id || '').trim())
-          .filter(Boolean)
+          .filter(Boolean),
       );
-      if (allLinkedIds.some((id) => configuredStaffIds.has(id))) {
-        console.info(`[Staff Message] Ignored unmatched message from linked Ops/Supplier account ${userId}`);
+      if (allLinkedIds.some((id) => registeredStaffIds.has(id) || compatibilityStaffIds.has(id))) {
+        console.info(`[Staff Message] Ignored unmatched message from registered Ops/Supplier account ${userId}`);
         return;
       }
 
