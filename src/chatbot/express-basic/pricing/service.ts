@@ -94,7 +94,7 @@ export function buildGeminiQuoteContext(session: ExpressBasicSession) {
       createdAt: current.createdAt,
       expiresAt: current.expiresAt,
     } : null,
-    quoteHistory: session.quoteHistory.map((quote) => ({
+    quoteHistory: session.quoteHistory.filter((quote): quote is QuoteRecord => Boolean(quote)).map((quote) => ({
       quoteNumber: quote.quoteVersion,
       shippingSnapshot: shippingSnapshot(quote.draftSnapshot as ExpressBasicSession['draft']),
       services: structuredClone(quote.services),

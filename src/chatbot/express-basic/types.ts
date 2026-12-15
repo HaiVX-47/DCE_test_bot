@@ -4,6 +4,36 @@ import type { PublicQuoteRecord, QuoteRecord } from './pricing/types';
 
 /** Legacy response field retained for API compatibility; unified processing never classifies intent. */
 export type ExpressBasicIntent = 'GREETING' | 'SERVICE_REQUEST' | 'PROVIDE_INFO' | 'INQUIRY' | 'SUPPORT' | 'STOP' | 'UNKNOWN';
+export type ExpressBasicRoute = 'A' | 'B';
+export type ExpressBasicStage = 'COLLECTING_SHIPPING' | 'WAITING_SHIPPING_CONFIRMATION' | 'WAITING_QUOTE' | 'WAITING_PRICE_ACCEPTANCE' | 'COLLECTING_CONTACTS';
+export type ShippingConfirmationDecision = 'CONFIRMED' | 'EDIT_REQUESTED' | 'UNCLEAR';
+export type PriceAcceptance = 'ACCEPTED' | 'REJECTED' | 'NONE';
+export interface ExpressBasicFlowState {
+  stage: ExpressBasicStage;
+  confirmationVersion: number | null;
+  confirmedShippingVersion: number | null;
+  acceptedQuoteVersion: number | null;
+}
+export type ExpressBasicDeliveryTransition =
+  | { type: 'SHIPPING_CONFIRMATION'; draftVersion: number }
+  | { type: 'QUOTE'; draftVersion: number; quoteVersion: number };
+export interface ExpressShippingAnalysis {
+  fields: Pick<ExpressBasicAnalysis['fields'], 'pickup' | 'destination' | 'items' | 'deliveryTime' | 'notes'>;
+  unresolvedFields: string[];
+  requestQuote: boolean;
+  stopRequested: boolean;
+  spamAssessment: { isSpam: boolean; reason: string };
+  ignoredFields?: Array<{ field: string; code: string; message: string }>;
+}
+export interface ExpressContactAnalysis {
+  fields: Pick<ExpressBasicAnalysis['fields'], 'senderName' | 'senderPhone' | 'receiverName' | 'receiverPhone'>;
+  priceAcceptance: PriceAcceptance;
+  shippingUpdateRequested: boolean;
+  requestQuote: boolean;
+  stopRequested: boolean;
+  spamAssessment: { isSpam: boolean; reason: string };
+  ignoredFields?: Array<{ field: string; code: string; message: string }>;
+}
 export interface ExpressBasicDraft extends ExpressFormInput {
   senderName: string | null;
   senderPhone: string | null;
@@ -68,6 +98,7 @@ export interface ExpressBasicSession {
   /** Temporary compatibility field for existing Web Test routes. Never identifies a Zalo customer. */
   experimentId?: string;
   formSent: boolean;
+  flow?: ExpressBasicFlowState;
   formToken: string | null;
   draftVersion: number;
   status: 'ACTIVE' | 'CLOSED';
@@ -92,6 +123,10 @@ export interface ExpressBasicSession {
 export interface ExpressBasicResponse {
   architecture: 'EXPRESS_BASIC';
   intent: ExpressBasicIntent | null;
+  route?: ExpressBasicRoute;
+  stage?: ExpressBasicStage;
+  /** Set by backend and acknowledged only after successful delivery. */
+  deliveryTransition?: ExpressBasicDeliveryTransition;
   reply: string;
   formPath: string | null;
   formSent: boolean;

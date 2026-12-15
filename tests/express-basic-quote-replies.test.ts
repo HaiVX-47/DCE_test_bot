@@ -62,7 +62,7 @@ test('summary shows package groups and multiplies per-package weight for the quo
   assert.match(summary, /Tổng khối lượng: 80 kg/u);
 });
 
-test('Maps quote addresses show only the city resolved for the same original URL', () => {
+test('Maps quote addresses show the normalized Vietmap address for the same original URL', () => {
   const pickup = 'https://maps.app.goo.gl/pickup';
   const destination = 'https://maps.app.goo.gl/destination';
   const draft = {
@@ -70,13 +70,13 @@ test('Maps quote addresses show only the city resolved for the same original URL
     pickup,
     destination,
     addressResolution: {
-      pickup: { rawAddress: pickup, normalizedAddress: pickup, city: 'Hà Nội', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
-      destination: { rawAddress: destination, normalizedAddress: destination, city: 'Hải Phòng', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
+      pickup: { rawAddress: pickup, normalizedAddress: '235 Trần Đại Nghĩa Phường Bạch Mai,Thành phố Hà Nội', city: 'Hà Nội', status: 'RESOLVED' as const, source: 'VIETMAP_REVERSE_GEOCODING' },
+      destination: { rawAddress: destination, normalizedAddress: 'Thôn Tràng, Tam Đa, Vĩnh Bảo, Thành phố Hải Phòng', city: 'Hải Phòng', status: 'RESOLVED' as const, source: 'VIETMAP_REVERSE_GEOCODING' },
     },
   };
   const summary = formatShippingSummary(draft);
-  assert.match(summary, new RegExp(`${pickup.replaceAll('.', '\\.')} \\(Hà Nội\\)`, 'u'));
-  assert.match(summary, new RegExp(`${destination.replaceAll('.', '\\.')} \\(Hải Phòng\\)`, 'u'));
+  assert.match(summary, /Điểm lấy hàng: 235 Trần Đại Nghĩa Phường Bạch Mai,Thành phố Hà Nội/u);
+  assert.match(summary, /Điểm giao hàng: Thôn Tràng, Tam Đa, Vĩnh Bảo, Thành phố Hải Phòng/u);
 });
 
 test('quote formatting does not attach a stale city or current-draft city to another Maps URL', () => {
@@ -86,16 +86,16 @@ test('quote formatting does not attach a stale city or current-draft city to ano
     ...snapshot,
     pickup: oldUrl,
     addressResolution: {
-      pickup: { rawAddress: oldUrl, normalizedAddress: oldUrl, city: 'Hải Phòng', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
+      pickup: { rawAddress: oldUrl, normalizedAddress: 'Địa chỉ cũ đã xác minh, Thành phố Hải Phòng', city: 'Hải Phòng', status: 'RESOLVED' as const, source: 'VIETMAP_REVERSE_GEOCODING' },
     },
   };
   const currentDraft = {
     ...snapshot,
     pickup: newUrl,
     addressResolution: {
-      pickup: { rawAddress: newUrl, normalizedAddress: newUrl, city: 'Hà Nội', status: 'RESOLVED' as const, source: 'GOOGLE_MAPS_LOCAL_DATA' },
+      pickup: { rawAddress: newUrl, normalizedAddress: 'Địa chỉ mới đã xác minh, Thành phố Hà Nội', city: 'Hà Nội', status: 'RESOLVED' as const, source: 'VIETMAP_REVERSE_GEOCODING' },
     },
   };
-  assert.match(formatShippingSummary(oldQuoteDraft), new RegExp(`${oldUrl.replaceAll('.', '\\.')} \\(Hải Phòng\\)`,'u'));
-  assert.doesNotMatch(formatShippingSummary({ ...currentDraft, addressResolution: oldQuoteDraft.addressResolution }), /\(Hà Nội\)|\(Hải Phòng\)/u);
+  assert.match(formatShippingSummary(oldQuoteDraft), /Địa chỉ cũ đã xác minh, Thành phố Hải Phòng/u);
+  assert.doesNotMatch(formatShippingSummary({ ...currentDraft, addressResolution: oldQuoteDraft.addressResolution }), /Địa chỉ cũ đã xác minh|Địa chỉ mới đã xác minh/u);
 });

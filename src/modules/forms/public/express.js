@@ -413,7 +413,10 @@
     if (!response.ok || result.status !== 'ACTIVE') throw new Error(result.error || 'FORM_SESSION_EXPIRED');
     const applied = applyServerDraft(result.draft, result.version, initial);
     if (applied) applyValidationState(result.validation, (result.draft?.items || []).map((item) => item.id), { clearStale: true });
-    if (Array.isArray(result.quoteHistory)) showLinkedQuote(result.quoteHistory.at(-1));
+    if (Array.isArray(result.quoteHistory)) {
+      const latest = result.quoteHistory.at(-1);
+      if (latest?.draftVersion === result.version) showLinkedQuote(latest);
+    }
     return { ...result, applied };
   }
   async function pollLinkedDraft() {
@@ -510,11 +513,16 @@
       }
     }
     showLinkedQuote(result.quote);
-    if (!result.quote && Array.isArray(result.quoteHistory)) showLinkedQuote(result.quoteHistory.at(-1));
+    if (!result.quote && Array.isArray(result.quoteHistory)) {
+      const latest = result.quoteHistory.at(-1);
+      if (latest?.draftVersion === result.version) showLinkedQuote(latest);
+    }
     const savedCount = [...submittedFields].filter((field) => acceptedOnSave.has(field) && !rejected.has(field) && unchanged(field)).length;
     const rejectedCount = rejected.size;
     if (result.validation?.status === 'VALID' && rejectedCount === 0) {
-      let summary = 'Thông tin vận chuyển đã đầy đủ và hợp lệ.';
+      let summary = token
+        ? 'Thông tin đã được lưu. Anh/chị quay lại hội thoại để xác nhận thông tin vận chuyển trước khi nhận báo giá.'
+        : 'Thông tin vận chuyển đã đầy đủ và hợp lệ.';
       if (result.quote?.status === 'SUCCESS') {
         summary += result.quoteDelivery === 'SENT'
           ? ' Báo giá đã được gửi qua Zalo.'

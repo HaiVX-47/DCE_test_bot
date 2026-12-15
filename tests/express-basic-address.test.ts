@@ -77,18 +77,18 @@ test('partial city information does not reject other valid form fields', () => {
   assert.ok(result.rejected.some((issue) => issue.field === 'pickup' && issue.code === 'PROVINCE_REQUIRED'));
 });
 
-test('Google Maps place data resolves province without requiring a ward and preserves the original URL', async () => {
+test('Google Maps place text without a selected coordinate stays unresolved and preserves the original URL', async () => {
   const raw = 'https://www.google.com/maps/place/Phuong+Me+Tri,+Quan+Nam+Tu+Liem,+Ha+Noi';
   const result = await resolveExpressBasicAddress(fullDraft(), 'destination', raw, 'FORM');
   assert.equal(result.valueToSave, raw);
   assert.equal(result.state.rawAddress, raw);
   assert.equal(result.state.normalizedAddress, raw);
-  assert.equal(result.state.city, 'Hà Nội');
-  assert.equal(result.state.status, 'RESOLVED');
+  assert.equal(result.state.city, null);
+  assert.equal(result.state.status, 'UNRESOLVED');
   assert.equal(result.geminiCalls, 0);
 });
 
-test('short Maps URLs expand using the current parser, but keep URL as the address', async () => {
+test('short Maps URLs with viewport-only coordinates do not infer a province', async () => {
   const originalFetch = globalThis.fetch;
   const raw = 'https://maps.app.goo.gl/address-test';
   const expanded = 'https://www.google.com/maps/place/H%C3%A0+N%E1%BB%99i/@21.018,105.784,17z';
@@ -106,8 +106,8 @@ test('short Maps URLs expand using the current parser, but keep URL as the addre
     assert.equal(result.valueToSave, raw);
     assert.equal(result.state.rawAddress, raw);
     assert.equal(result.state.normalizedAddress, raw);
-    assert.equal(result.state.city, 'Hà Nội');
-    assert.equal(result.state.source, 'GOOGLE_MAPS_LOCAL_DATA');
+    assert.equal(result.state.city, null);
+    assert.equal(result.state.source, 'GOOGLE_MAPS_UNRESOLVED');
     assert.equal(result.geminiCalls, 0);
   } finally {
     globalThis.fetch = originalFetch;
@@ -137,7 +137,7 @@ test('An Viet short link does not infer Hanoi from its viewport or unsupported l
   }
 });
 
-test('Hà Đông Hải Phòng link resolves only the province, never a guessed ward or district', async () => {
+test('Hà Đông Hải Phòng link with a selected place point stays unresolved when Vietmap is unavailable', async () => {
   const originalFetch = globalThis.fetch;
   const raw = 'https://maps.app.goo.gl/TnYSzkWaC3hnKVm98';
   const expanded = 'https://www.google.com/maps/place/H%C3%A0+%C4%91%C3%B4ng+h%E1%BA%A3i+ph%C3%B2ng/@20.821785,106.4641698,15.31z/data=!4m6!3m5!1s0x3135890015f0e279:0x900df5fb444dace!8m2!3d20.8240604!4d106.4665059';
@@ -146,11 +146,11 @@ test('Hà Đông Hải Phòng link resolves only the province, never a guessed w
     const result = await resolveExpressBasicAddress(fullDraft(), 'destination', raw, 'CHAT');
     assert.equal(result.valueToSave, raw);
     assert.equal(result.state.normalizedAddress, raw);
-    assert.equal(result.state.city, 'Hải Phòng');
-    assert.equal(result.state.status, 'RESOLVED');
-    assert.equal(result.state.source, 'GOOGLE_MAPS_LOCAL_DATA');
+    assert.equal(result.state.city, null);
+    assert.equal(result.state.status, 'UNRESOLVED');
+    assert.equal(result.state.source, 'VIETMAP_UNRESOLVED');
     assert.equal(result.geminiCalls, 0);
-    assert.doesNotMatch(result.state.normalizedAddress || '', /Đằng Hải|Hải An/u);
+    assert.equal(result.state.normalizedAddress, raw);
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -228,7 +228,7 @@ test('customer can clarify province for a stored Maps URL without replacing it',
   }
 });
 
-test('changing a Maps URL resolves the new city rather than carrying the prior city', async () => {
+test('changing a Maps URL without selected coordinates cannot carry a prior city', async () => {
   const originalFetch = globalThis.fetch;
   const oldRaw = 'https://maps.app.goo.gl/old';
   const newRaw = 'https://maps.app.goo.gl/new';
@@ -247,8 +247,8 @@ test('changing a Maps URL resolves the new city rather than carrying the prior c
     const changed = await resolveExpressBasicAddress(session.draft, 'pickup', newRaw, 'CHAT');
     assert.equal(changed.valueToSave, newRaw);
     assert.equal(changed.state.rawAddress, newRaw);
-    assert.equal(changed.state.city, 'Hải Phòng');
-    assert.equal(changed.state.status, 'RESOLVED');
+    assert.equal(changed.state.city, null);
+    assert.equal(changed.state.status, 'UNRESOLVED');
   } finally {
     globalThis.fetch = originalFetch;
   }

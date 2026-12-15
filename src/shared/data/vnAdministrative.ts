@@ -409,7 +409,11 @@ function coordinateAreaHint(latitude: number | null, longitude: number | null): 
 }
 
 /** Extract place text and distinguish a selected place/query point from a map viewport center. */
-export function extractGoogleMapsMetadata(input: string, fallbackAddress: string | null = null): GoogleMapsMetadata {
+export function extractGoogleMapsMetadata(
+  input: string,
+  fallbackAddress: string | null = null,
+  includeAreaHint = true,
+): GoogleMapsMetadata {
   const result: GoogleMapsMetadata = {
     placeName: fallbackAddress?.trim() || null,
     latitude: null,
@@ -466,7 +470,7 @@ export function extractGoogleMapsMetadata(input: string, fallbackAddress: string
     if (point) coordinate(point[1], point[2], 'QUERY');
   }
 
-  result.areaHint = coordinateAreaHint(result.latitude, result.longitude);
+  result.areaHint = includeAreaHint ? coordinateAreaHint(result.latitude, result.longitude) : null;
   return result;
 }
 

@@ -5,6 +5,7 @@ import { getDraft, getDraftVersion } from './draft';
 import { buildPublicQuoteHistory, getCurrentValidation } from './pricing/service';
 import { ensureConversationControl, pauseForGeminiFailure } from '../conversation/control';
 import { buildGeminiFailureReply } from './failure-reply';
+import { acknowledgeFlowDelivery, getCurrentRoute } from './flow';
 
 export const expressBasicRouter = Router();
 const EXPERIMENT_ID = /^[a-zA-Z0-9_-]{1,100}$/u;
@@ -23,6 +24,8 @@ expressBasicRouter.get('/api/express-basic/session/:experimentId', async (req, r
         version: getDraftVersion(session),
         draft: getDraft(session),
         formSent: session.formSent,
+        route: getCurrentRoute(session),
+        stage: session.flow?.stage || 'COLLECTING_SHIPPING',
         closed: session.status === 'CLOSED',
         intent: session.lastIntent || null,
         validation: getCurrentValidation(session),
@@ -113,6 +116,12 @@ expressBasicRouter.post('/api/express-basic/playground', async (req, res) => {
         console.warn(`[EXPRESS_BASIC_WEB_GEMINI_FAILURE] experiment=${experimentId} code=${processed.geminiFailureCode} fallback=${delivery.sent ? 'RETURNED' : 'NOT_RETURNED'}`);
         if (messageId) storeExperimentIdempotentResult(experimentId, messageId, processed);
         return processed;
+      }
+      if (processed.reply.trim()) {
+        acknowledgeFlowDelivery(working, processed.deliveryTransition);
+        processed.route = getCurrentRoute(working);
+        processed.stage = working.flow?.stage;
+        processed.aiTrace?.steps.push({ node: 'quote_delivery', status: 'info', reason: processed.deliveryTransition ? 'WEB_TEST_RESPONSE_ACKNOWLEDGED' : 'NO_FLOW_TRANSITION', detail: { channel: 'WEB_TEST', deliveryTransition: processed.deliveryTransition?.type ?? null, route: processed.route, stage: processed.stage } });
       }
       if (processed.newOrder) replaceClosedSessionWithNewOrder(session, working);
       else commitSessionChanges(session, working);

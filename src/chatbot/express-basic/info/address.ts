@@ -3,11 +3,11 @@ import type { AITraceStep } from '../../../shared/types';
 import { expandMapsUrl, isAllowedGoogleMapsUrl } from '../../../shared/data/googleMapsLinks';
 import {
   extractGoogleMapsMetadata,
-  parseGoogleMapsLocation,
   resolveProvinceFromAddress,
 } from '../../../shared/data/vnAdministrative';
 import type { ModelCall } from '../../services/gemini-client';
 import { extractProvinceWithGemini, verifyProvinceName, type ProvinceConversationMessage } from './province-extractor';
+import { reverseGeocodeWithVietmap } from './vietmap';
 import type {
   ExpressAddressResolutionState,
   ExpressFormInput,
@@ -40,10 +40,6 @@ function issueFor(field: ExpressAddressField, code: string): FormValidationIssue
   };
 }
 
-function provinceFromMapText(text: string): string | null {
-  return resolveProvinceFromAddress(text).city;
-}
-
 /**
  * Express Basic address handling preserves what the customer entered and
  * resolves only the city needed by Pricing Engine. Gemini is used only as a
@@ -69,16 +65,30 @@ export async function resolveExpressBasicAddress(
   }];
 
   let city: string | null = null;
+  let normalizedAddress: string | null = null;
+  let apiVerified = false;
   let resolutionSource = 'CUSTOMER_TEXT';
   let issueCode: string | null = null;
   let mapsTrace: Record<string, unknown> | null = null;
   let geminiCalls = 0;
   let tokenUsage: Record<string, unknown> | null = null;
 
+  const previousResolution = _currentDraft.addressResolution?.[field];
+  const unchangedResolvedAddress = _currentDraft[field].trim() === value
+    && previousResolution?.status === 'RESOLVED'
+    && typeof previousResolution.city === 'string'
+    && Boolean(previousResolution.city.trim())
+    && (inputType === 'TEXT' || previousResolution.source === 'VIETMAP_REVERSE_GEOCODING');
+
   if (!value) {
     issueCode = 'REQUIRED';
   } else if (value.length > 2_000) {
     issueCode = 'VALUE_TOO_LONG';
+  } else if (unchangedResolvedAddress) {
+    city = previousResolution?.city || null;
+    normalizedAddress = previousResolution?.normalizedAddress || null;
+    resolutionSource = previousResolution?.source || 'PREVIOUSLY_RESOLVED';
+    apiVerified = resolutionSource === 'VIETMAP_REVERSE_GEOCODING';
   } else if (isUrl(value)) {
     if (!isAllowedGoogleMapsUrl(value)) {
       issueCode = 'ADDRESS_URL_NOT_ALLOWED';
@@ -87,24 +97,51 @@ export async function resolveExpressBasicAddress(
       try {
         const expanded = await expandMapsUrl(value);
         const finalUrl = expanded?.url.href || value;
-        const parsed = parseGoogleMapsLocation(finalUrl);
-        const metadata = extractGoogleMapsMetadata(finalUrl);
+        const metadata = extractGoogleMapsMetadata(finalUrl, null, false);
         mapsTrace = {
           finalUrl,
           followedUrls: expanded?.followed || [value],
-          parserMatched: Boolean(parsed || metadata.placeName),
-          parsedPlace: parsed?.address || null,
+          parserMatched: Boolean(metadata.placeName || metadata.latitude !== null),
+          parsedPlace: metadata.placeName,
           metadata,
         };
-        const placeCity = provinceFromMapText(parsed?.address || metadata.placeName || '');
-        // A selected place/query coordinate is useful geographic evidence. A
-        // viewport center is not, because it may only represent the map view.
-        const areaCity = metadata.coordinateSource === 'PLACE' || metadata.coordinateSource === 'QUERY'
-          ? provinceFromMapText(metadata.areaHint || '')
-          : null;
-        city = placeCity || areaCity;
-        resolutionSource = city ? 'GOOGLE_MAPS_LOCAL_DATA' : 'GOOGLE_MAPS_UNRESOLVED';
-        if (!city) issueCode = 'PROVINCE_REQUIRED';
+        const validCoordinates = (metadata.coordinateSource === 'PLACE' || metadata.coordinateSource === 'QUERY')
+          && metadata.latitude !== null && metadata.longitude !== null;
+        if (validCoordinates) {
+          const vietmapStarted = Date.now();
+          const result = await reverseGeocodeWithVietmap(metadata.latitude!, metadata.longitude!);
+          const stillCurrent = !shouldContinue || await shouldContinue();
+          if (result.ok && stillCurrent) {
+            city = result.city;
+            normalizedAddress = result.address;
+            resolutionSource = 'VIETMAP_REVERSE_GEOCODING';
+            apiVerified = true;
+          } else {
+            city = null;
+            resolutionSource = stillCurrent ? 'VIETMAP_UNRESOLVED' : 'AUTOMATION_PAUSED';
+            issueCode = stillCurrent ? 'PROVINCE_REQUIRED' : 'AUTOMATION_PAUSED_ADDRESS_REVIEW';
+          }
+          traceSteps.push({
+            node: 'vietmap_reverse_geocoding',
+            status: result.ok && stillCurrent ? 'ok' : 'info',
+            reason: stillCurrent ? (result.ok ? 'VIETMAP_ADDRESS_RESOLVED' : result.reason) : 'AUTOMATION_PAUSED_ADDRESS_REVIEW',
+            elapsedMs: Date.now() - vietmapStarted,
+            detail: safeDetail({
+              field,
+              latitude: metadata.latitude,
+              longitude: metadata.longitude,
+              coordinateSource: metadata.coordinateSource,
+              normalizedAddress,
+              city,
+              apiVerified,
+              geminiCalls: 0,
+            }),
+          });
+        } else {
+          city = null;
+          resolutionSource = 'GOOGLE_MAPS_UNRESOLVED';
+          issueCode = 'PROVINCE_REQUIRED';
+        }
       } catch {
         // Keep the original URL; a failed/unsupported expansion only means we
         // cannot determine the city yet.
@@ -112,55 +149,57 @@ export async function resolveExpressBasicAddress(
         resolutionSource = 'GOOGLE_MAPS_UNRESOLVED';
       }
     }
-  } else {
-    const previousResolution = _currentDraft.addressResolution?.[field];
-    const unchangedResolvedAddress = _currentDraft[field].trim() === value
-      && previousResolution?.status === 'RESOLVED'
-      && typeof previousResolution.city === 'string'
-      && Boolean(previousResolution.city.trim());
-    if (unchangedResolvedAddress) {
-      city = previousResolution.city || null;
-      resolutionSource = previousResolution.source || 'PREVIOUSLY_RESOLVED';
+  } else if (isCoordinate(value)) {
+    const metadata = extractGoogleMapsMetadata(value);
+    const validCoordinates = metadata.coordinateSource === 'QUERY'
+      && metadata.latitude !== null && metadata.longitude !== null;
+    if (validCoordinates) {
+      const vietmapStarted = Date.now();
+      const result = await reverseGeocodeWithVietmap(metadata.latitude!, metadata.longitude!);
+      const stillCurrent = !shouldContinue || await shouldContinue();
+      if (result.ok && stillCurrent) {
+        city = result.city;
+        normalizedAddress = result.address;
+        resolutionSource = 'VIETMAP_REVERSE_GEOCODING';
+        apiVerified = true;
+      } else {
+        city = null;
+        resolutionSource = stillCurrent ? 'VIETMAP_UNRESOLVED' : 'AUTOMATION_PAUSED';
+        issueCode = stillCurrent ? 'PROVINCE_REQUIRED' : 'AUTOMATION_PAUSED_ADDRESS_REVIEW';
+      }
+      traceSteps.push({
+        node: 'vietmap_reverse_geocoding',
+        status: result.ok && stillCurrent ? 'ok' : 'info',
+        reason: stillCurrent ? (result.ok ? 'VIETMAP_ADDRESS_RESOLVED' : result.reason) : 'AUTOMATION_PAUSED_ADDRESS_REVIEW',
+        elapsedMs: Date.now() - vietmapStarted,
+        detail: safeDetail({ field, latitude: metadata.latitude, longitude: metadata.longitude, coordinateSource: metadata.coordinateSource, normalizedAddress, city, apiVerified, geminiCalls: 0 }),
+      });
     } else {
-      const direct = resolveProvinceFromAddress(value);
-      city = direct.city;
-      resolutionSource = direct.source;
-      if (!city && isCoordinate(value)) {
-        const metadata = extractGoogleMapsMetadata(value);
-        if (metadata.coordinateSource === 'QUERY') city = provinceFromMapText(metadata.areaHint || '');
-        if (city) resolutionSource = 'GOOGLE_MAPS_LOCAL_DATA';
-      }
+      issueCode = 'PROVINCE_REQUIRED';
+      resolutionSource = 'GOOGLE_MAPS_UNRESOLVED';
+    }
+  } else {
+    const direct = resolveProvinceFromAddress(value);
+    city = direct.city;
+    resolutionSource = direct.source;
 
-      if (!city && inputType === 'TEXT' && source === 'CHAT' && modelCall) {
-        geminiCalls = 1;
-        const extracted = await extractProvinceWithGemini({ address: value, history }, modelCall);
-        tokenUsage = extracted.tokenUsage;
-        const extractedCity = extracted.output?.city ?? null;
-        const verifiedCity = verifyProvinceName(extractedCity);
-        city = verifiedCity;
-        resolutionSource = city ? 'GEMINI_PROVINCE' : 'UNRESOLVED';
-        traceSteps.push({
-          node: 'province_extraction',
-          status: city ? 'ok' : 'info',
-          reason: extracted.errorCode
-            ? 'PROVINCE_EXTRACTION_FAILED'
-            : city ? 'PROVINCE_EXTRACTED_AND_VERIFIED' : 'PROVINCE_NOT_VERIFIED',
-          elapsedMs: extracted.elapsedMs,
-          detail: safeDetail({
-            field,
-            address: value,
-            extractedCity,
-            verifiedCity,
-            status: extracted.errorCode ? 'ERROR' : city ? 'RESOLVED' : 'UNRESOLVED',
-            reason: extracted.errorCode || (city ? 'EXACT_PROVINCE_NAME_OR_ALIAS_MATCH' : 'NO_EXACT_PROVINCE_MATCH'),
-            errorCode: extracted.errorCode,
-            rawOutput: extracted.rawOutput,
-            requestInput: { address: value, history: history.slice(-7) },
-            tokenUsage,
-            elapsedMs: extracted.elapsedMs,
-          }),
-        });
-      }
+    if (!city && source === 'CHAT' && modelCall) {
+      geminiCalls = 1;
+      const extracted = await extractProvinceWithGemini({ address: value, history }, modelCall);
+      tokenUsage = extracted.tokenUsage;
+      const extractedCity = extracted.output?.city ?? null;
+      const verifiedCity = verifyProvinceName(extractedCity);
+      city = verifiedCity;
+      resolutionSource = city ? 'GEMINI_PROVINCE' : 'UNRESOLVED';
+      traceSteps.push({
+        node: 'province_extraction',
+        status: city ? 'ok' : 'info',
+        reason: extracted.errorCode
+          ? 'PROVINCE_EXTRACTION_FAILED'
+          : city ? 'PROVINCE_EXTRACTED_AND_VERIFIED' : 'PROVINCE_NOT_VERIFIED',
+        elapsedMs: extracted.elapsedMs,
+        detail: safeDetail({ field, address: value, extractedCity, verifiedCity, status: extracted.errorCode ? 'ERROR' : city ? 'RESOLVED' : 'UNRESOLVED', reason: extracted.errorCode || (city ? 'EXACT_PROVINCE_NAME_OR_ALIAS_MATCH' : 'NO_EXACT_PROVINCE_MATCH'), errorCode: extracted.errorCode, rawOutput: extracted.rawOutput, requestInput: { address: value, history: history.slice(-7) }, tokenUsage, elapsedMs: extracted.elapsedMs }),
+      });
     }
     if (!city) issueCode = 'PROVINCE_REQUIRED';
   }
@@ -183,6 +222,8 @@ export async function resolveExpressBasicAddress(
     issueCode = 'AUTOMATION_PAUSED_ADDRESS_REVIEW';
     city = null;
     resolutionSource = 'AUTOMATION_PAUSED';
+    normalizedAddress = null;
+    apiVerified = false;
   }
 
   const issue = issueCode && issueCode !== 'REQUIRED' && issueCode !== 'VALUE_TOO_LONG'
@@ -192,7 +233,7 @@ export async function resolveExpressBasicAddress(
       : undefined;
   const state: ExpressAddressResolutionState = {
     rawAddress: addressToStore,
-    normalizedAddress: addressToStore || null,
+    normalizedAddress: normalizedAddress || addressToStore || null,
     city,
     status: city ? 'RESOLVED' : 'UNRESOLVED',
     source: resolutionSource,
@@ -204,8 +245,8 @@ export async function resolveExpressBasicAddress(
     traceSteps.push({
       node: 'google_maps_parsing',
       status: city ? 'ok' : 'info',
-      reason: city ? 'PROVINCE_RESOLVED_FROM_MAPS_DATA' : 'MAPS_DATA_DOES_NOT_IDENTIFY_PROVINCE',
-      detail: safeDetail({ source, field, rawAddress: value, maps: mapsTrace, city, apiVerified: false }),
+      reason: city ? 'PROVINCE_RESOLVED_FROM_VIETMAP' : 'MAPS_COORDINATES_UNRESOLVED',
+      detail: safeDetail({ source, field, rawAddress: value, maps: mapsTrace, city, normalizedAddress: state.normalizedAddress, apiVerified }),
     });
   }
   traceSteps.push({

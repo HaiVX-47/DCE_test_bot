@@ -5,6 +5,7 @@ process.env.GEMINI_API_KEY = '';
 process.env.DATABASE_URL = '';
 process.env.ZALO_OA_ACCESS_TOKEN = '';
 process.env.ZALO_REFRESH_TOKEN = '';
+process.env.VIETMAP_API_KEY = '';
 runtime.zalo.live = false;
 runtime.zalo.tokenMode = 'disabled';
 runtime.supplier.enabled = false;

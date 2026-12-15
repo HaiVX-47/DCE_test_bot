@@ -293,10 +293,11 @@ test('Compose attaches only the app to the shared relay network and deploy ensur
   const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8');
   assert.match(compose, /"2701:2700"/u);
   assert.match(compose, /pg_data:/u);
-  assert.match(compose, /@postgres:2732/u);
+  assert.match(compose, /DATABASE_URL: "\$\{DATABASE_URL:\?DATABASE_URL must be configured\}"/u);
   assert.doesNotMatch(compose, /ADMIN_PASSCODE/u);
   assert.match(compose, /APP_URL: \$\{APP_URL:\?APP_URL must be configured\}/u);
   assert.match(compose, /GEMINI_API_KEY: \$\{GEMINI_API_KEY:-\}/u);
+  assert.match(compose, /VIETMAP_API_KEY: \$\{VIETMAP_API_KEY:-\}/u);
   assert.match(compose, /ZALO_APP_ID: \$\{ZALO_APP_ID:-\}/u);
   assert.match(compose, /ZALO_APP_SECRET: \$\{ZALO_APP_SECRET:-\}/u);
   assert.doesNotMatch(compose, /ZALO_OA_ACCESS_TOKEN|ZALO_REFRESH_TOKEN/u);

@@ -3,11 +3,7 @@ import {
   isGenericCargoWord,
 } from '../../../chatbot/extraction/express';
 import { relativeDate } from '../../../chatbot/validation/field-check';
-import {
-  extractGoogleMapsMetadata,
-  parseGoogleMapsLocation,
-  resolveProvinceFromAddress,
-} from '../../../shared/data/vnAdministrative';
+import { resolveProvinceFromAddress } from '../../../shared/data/vnAdministrative';
 import type {
   ExpressAddressResolutionState,
   ExpressFormDimensions,
@@ -109,6 +105,10 @@ function looksLikeUrl(text: string): boolean {
   return /(?:https?:\/\/|www\.)/iu.test(text.trim());
 }
 
+function looksLikeCoordinate(text: string): boolean {
+  return /^(?:loc:)?\s*-?\d{1,2}\.\d{3,8}\s*,\s*-?\d{1,3}\.\d{3,8}\s*$/iu.test(text.trim());
+}
+
 interface AddressCheck {
   accepted?: RecordValue;
   issue?: FormValidationIssue;
@@ -135,10 +135,18 @@ function validateAddress(
     return { issue: { field, code: 'REQUIRED', message: `Vui lòng nhập ${label} cụ thể.` } };
   }
 
-  let city = resolution?.status === 'RESOLVED' && typeof resolution.city === 'string'
-    ? resolution.city
-    : resolveProvinceFromAddress(cleaned).city;
-  let source = city ? 'customer_provided_city' : 'unresolved';
+  const matchingResolution = resolution?.rawAddress.trim() === cleaned ? resolution : undefined;
+  const mapInput = looksLikeUrl(cleaned) || looksLikeCoordinate(cleaned);
+  const trustedResolution = mapInput
+    ? matchingResolution && ['VIETMAP_REVERSE_GEOCODING', 'CUSTOMER_PROVIDED_CITY_FOR_EXISTING_ADDRESS'].includes(matchingResolution.source)
+      ? matchingResolution
+      : undefined
+    : matchingResolution;
+  let city: string | null = trustedResolution?.status === 'RESOLVED'
+    && typeof trustedResolution.city === 'string' && trustedResolution.city.trim()
+    ? trustedResolution.city
+    : null;
+  let source = city ? trustedResolution?.source || 'backend_address_resolution' : 'unresolved';
   if (looksLikeUrl(cleaned)) {
     if (!isAllowedMapsUrl(cleaned)) {
       return {
@@ -150,15 +158,22 @@ function validateAddress(
       };
     }
 
-    const parsed = parseGoogleMapsLocation(cleaned);
-    const metadata = extractGoogleMapsMetadata(cleaned);
-    city = resolveProvinceFromAddress(parsed?.address || metadata.placeName || '').city
-      || ((metadata.coordinateSource === 'PLACE' || metadata.coordinateSource === 'QUERY')
-        ? resolveProvinceFromAddress(metadata.areaHint || '').city
-        : null)
-      || city;
-    source = city ? 'google_maps_local_data' : 'google_maps_unresolved';
+    // Maps links are trusted only when this backend has a matching resolved
+    // Address Resolution. Never infer a province from local map metadata here.
+    source = city ? source : 'google_maps_unresolved';
+  } else if (looksLikeCoordinate(cleaned)) {
+    // Coordinate strings follow the same trusted-resolution rule as Maps URLs.
+    source = city ? source : 'vietmap_unresolved';
+  } else if (!city) {
+    // Preserve the existing behavior for ordinary text addresses.
+    city = resolveProvinceFromAddress(cleaned).city;
+    source = city ? 'customer_provided_city' : 'unresolved';
   }
+
+  const normalizedAddress = trustedResolution?.status === 'RESOLVED'
+    && trustedResolution.rawAddress.trim() === cleaned
+    ? trustedResolution.normalizedAddress?.trim() || cleaned
+    : cleaned;
 
   const issue = city ? undefined : {
     field,
@@ -168,10 +183,10 @@ function validateAddress(
   return {
     accepted: {
       raw,
-      address: raw.trim(),
+      address: normalizedAddress,
       city,
       source,
-      apiVerified: false,
+      apiVerified: trustedResolution?.source === 'VIETMAP_REVERSE_GEOCODING' && city !== null,
     },
     ...(issue ? { issue } : {}),
   };

@@ -8,6 +8,7 @@ import {
   validateExpressDraft,
 } from './draft';
 import type { ExpressBasicSession } from './types';
+import { formatAddressForCustomer } from './info/address-display';
 
 type ShippingField = 'pickup' | 'destination' | 'items' | 'deliveryTime';
 
@@ -61,8 +62,8 @@ export function buildGeminiFailureReply(session: ExpressBasicSession): string {
   }).join('; ');
 
   const lines = [
-    `1. Địa chỉ lấy hàng: ${render('pickup', text(draft.pickup))}`,
-    `2. Địa chỉ giao hàng: ${render('destination', text(draft.destination))}`,
+    `1. Địa chỉ lấy hàng: ${render('pickup', formatAddressForCustomer(draft, 'pickup'))}`,
+    `2. Địa chỉ giao hàng: ${render('destination', formatAddressForCustomer(draft, 'destination'))}`,
     `3. Hàng hóa: ${render('items', items)}`,
     `4. Thời gian giao nhận: ${render('deliveryTime', text(draft.deliveryTime))}`,
   ];

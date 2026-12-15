@@ -2,6 +2,7 @@ import type { ShippingInfo } from '../../../shared/types';
 import { normalizeFormWeight, validDimensions, validQuantity } from '../../../modules/forms/express/validator';
 import type { ExpressFormInput } from '../../../modules/forms/express/types';
 import { resolveProvinceFromAddress } from '../../../shared/data/vnAdministrative';
+import { isAllowedGoogleMapsUrl } from '../../../shared/data/googleMapsLinks';
 
 export type PricingAdapterResult =
   | { ok: true; shippingInfo: ShippingInfo }
@@ -14,11 +15,17 @@ const toKg = (weight: number | null, unit: string): number | null =>
 export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdapterResult {
   const items = draft.items;
   if (!items.length) return { ok: false, reason: 'NO_CARGO_ITEMS' };
+  const isCoordinate = (value: string) => /^(?:loc:)?\s*-?\d{1,2}\.\d{3,8}\s*,\s*-?\d{1,3}\.\d{3,8}\s*$/iu.test(value.trim());
   const addressCity = (field: 'pickup' | 'destination', raw: string) => {
     const resolution = draft.addressResolution?.[field];
-    return resolution?.rawAddress.trim() === raw.trim() && resolution.status === 'RESOLVED'
-      ? resolution.city || resolveProvinceFromAddress(raw).city
-      : resolveProvinceFromAddress(raw).city;
+    const mapInput = isAllowedGoogleMapsUrl(raw) || isCoordinate(raw);
+    const trustedSource = !mapInput || ['VIETMAP_REVERSE_GEOCODING', 'CUSTOMER_PROVIDED_CITY_FOR_EXISTING_ADDRESS'].includes(resolution?.source || '');
+    const matchesResolved = trustedSource && resolution?.rawAddress.trim() === raw.trim()
+      && resolution.status === 'RESOLVED' && Boolean(resolution.city?.trim());
+    if (isAllowedGoogleMapsUrl(raw) || isCoordinate(raw)) {
+      return matchesResolved ? resolution?.city || null : null;
+    }
+    return matchesResolved ? resolution?.city || resolveProvinceFromAddress(raw).city : resolveProvinceFromAddress(raw).city;
   };
   const senderCity = addressCity('pickup', draft.pickup);
   const receiverCity = addressCity('destination', draft.destination);
@@ -72,8 +79,20 @@ export function adaptExpressDraftToPricing(draft: ExpressFormInput): PricingAdap
   if (!Number.isFinite(totalVolumeCm3)) return { ok: false, reason: 'INVALID_NORMALIZED_VOLUME' };
 
   const shippingInfo: ShippingInfo = {
-    sender: { address: draft.pickup.trim(), city: senderCity },
-    receiver: { address: draft.destination.trim(), city: receiverCity },
+    sender: {
+      address: draft.addressResolution?.pickup?.rawAddress.trim() === draft.pickup.trim()
+        && draft.addressResolution.pickup.status === 'RESOLVED'
+        ? draft.addressResolution.pickup.normalizedAddress?.trim() || draft.pickup.trim()
+        : draft.pickup.trim(),
+      city: senderCity,
+    },
+    receiver: {
+      address: draft.addressResolution?.destination?.rawAddress.trim() === draft.destination.trim()
+        && draft.addressResolution.destination.status === 'RESOLVED'
+        ? draft.addressResolution.destination.normalizedAddress?.trim() || draft.destination.trim()
+        : draft.destination.trim(),
+      city: receiverCity,
+    },
     cargo: {
       items: totalWeight !== null ? normalizedItems : [],
       name: items.map((item) => item.name).join(', '),

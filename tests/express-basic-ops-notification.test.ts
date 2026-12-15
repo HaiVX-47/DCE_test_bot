@@ -7,6 +7,7 @@ import { buildOpsNotificationMessage, sendExpressBasicOpsNotification } from '..
 import { createEmptyDraft } from '../src/chatbot/express-basic/draft';
 import type { ExpressBasicSession } from '../src/chatbot/express-basic/types';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
+import { acknowledgeFlowDelivery } from '../src/chatbot/express-basic/flow';
 import { GEMINI_TIME_VALIDATOR_SYSTEM } from '../src/chatbot/express-basic/time-validator';
 import type { ExpressBasicAnalysis } from '../src/chatbot/express-basic/types';
 import type { ModelCall } from '../src/chatbot/services/gemini-client';
@@ -288,7 +289,7 @@ test('formatter omits unrecorded optional customer and note fields', () => {
   assert.doesNotMatch(text, /📝 Ghi chú:/u);
 });
 
-test('Express Basic sends Ops notice only on the incomplete-to-complete transition', async () => {
+test('Express Basic sends Ops notice only after delivered shipping confirmation', async () => {
   const db = installOpsAccounts(['linked-ops-user']);
   const oldRoutes = pricingState.activeStandardRoutes;
   pricingState.activeStandardRoutes = [];
@@ -326,7 +327,12 @@ test('Express Basic sends Ops notice only on the incomplete-to-complete transiti
 
     const first = await processExpressBasic(session, 'Bổ sung 5kg hoa quả, chiều mai', modelCall, options);
     assert.equal(first.validation?.status, 'VALID');
-    assert.equal(first.quote?.status, 'UNAVAILABLE');
+    assert.equal(first.quote, undefined);
+    assert.equal(first.deliveryTransition?.type, 'SHIPPING_CONFIRMATION');
+    assert.equal(sent.length, 0);
+
+    acknowledgeFlowDelivery(session, first.deliveryTransition);
+    await processExpressBasic(session, '1', modelCall, options);
     assert.equal(sent.length, 1);
     assert.match(sent[0], /^⚠️ ĐÂY CHỈ LÀ TEST – KHÔNG XỬ LÝ ĐƠN HÀNG/u);
     assert.equal(session.opsNotification?.status, 'SENT');

@@ -33,6 +33,7 @@ services:
       APP_URL: ${APP_URL:?APP_URL must be configured}
       ZALO_TEST_OPEN: ${ZALO_TEST_OPEN:-false}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      VIETMAP_API_KEY: ${VIETMAP_API_KEY:-}
       DATABASE_URL: "${DATABASE_URL:?DATABASE_URL must be configured}"
       ZALO_APP_ID: ${ZALO_APP_ID:-}
       ZALO_APP_SECRET: ${ZALO_APP_SECRET:-}
@@ -69,7 +70,6 @@ services:
         aliases:
           - dce-test-bot-relay
 
-
   call-monitoring-pbx-prepare:
     profiles: ["call-monitoring"]
     build:
@@ -104,7 +104,11 @@ services:
       timeout: 5s
       retries: 6
       start_period: 10s
-
+    networks:
+      default: {}
+      dce-webhook-relay:
+        aliases:
+          - call-monitoring-ami-tunnel
 
 volumes:
   pg_data:

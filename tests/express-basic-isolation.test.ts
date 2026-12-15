@@ -46,7 +46,7 @@ test('playground endpoint isolates experiments, deduplicates message IDs and has
     assert.deepEqual(formSession, repeatedFormOffer);
     assert.equal(formSession.formSent, false);
     assert.equal(formSession.formPath, null);
-    assert.equal(calls, 3); // duplicate message IDs return the cached first Gemini response
+    assert.equal(calls, 6); // Each non-duplicate incomplete turn uses Gemini 1 then Gemini 2.
     assert.equal(first.draft.pickup, '');
     assert.equal(other.draft.pickup, '');
     assert.equal(other.draft.destination, '');

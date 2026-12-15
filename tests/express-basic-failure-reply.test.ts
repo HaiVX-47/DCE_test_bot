@@ -72,6 +72,24 @@ test('invalid stored address is shown unchanged and marked for review', () => {
   assert.doesNotMatch(reply, /Hà Nội/u);
 });
 
+test('failure confirmation displays matching normalized address from Vietmap', () => {
+  const session = makeSession();
+  const raw = 'https://maps.app.goo.gl/pickup';
+  session.draft.pickup = raw;
+  session.draft.addressResolution = {
+    pickup: {
+      rawAddress: raw,
+      normalizedAddress: '235 Trần Đại Nghĩa Phường Bạch Mai,Thành phố Hà Nội',
+      city: 'Hà Nội',
+      status: 'RESOLVED',
+      source: 'VIETMAP_REVERSE_GEOCODING',
+    },
+  };
+  const reply = buildGeminiFailureReply(session);
+  assert.match(reply, /235 Trần Đại Nghĩa Phường Bạch Mai,Thành phố Hà Nội/u);
+  assert.doesNotMatch(reply, /maps\.app\.goo\.gl/u);
+});
+
 test('blocking pending pickup update marks old value for confirmation without deleting it', () => {
   const session = makeSession();
   session.draft.pickup = '293 phố Vọng, Phường Đồng Tâm, Quận Hai Bà Trưng, Hà Nội';
