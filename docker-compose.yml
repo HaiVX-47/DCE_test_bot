@@ -38,6 +38,7 @@ services:
       ZALO_APP_ID: ${ZALO_APP_ID:-}
       ZALO_APP_SECRET: ${ZALO_APP_SECRET:-}
       ZALO_TOKEN_CACHE_FILE: /app/token-data/.zalo_token.json
+      ZALO_SHARED_TOKEN_CACHE_FILE: /app/shipbot-token/.zalo_token.json
       ZALO_WEBHOOK_RELAY_SECRET: ${ZALO_WEBHOOK_RELAY_SECRET:-}
       ZALO_WEBHOOK_RELAY_ONLY: ${ZALO_WEBHOOK_RELAY_ONLY:-true}
       CALL_MONITORING_AMI_HOST: ${CALL_MONITORING_AMI_HOST:-call-monitoring-ami-tunnel}
@@ -64,6 +65,7 @@ services:
       - ./call-monitoring-service/data:/app/data
       - ./call-monitoring-service/logs:/app/logs
       - test_bot_token_data:/app/token-data
+      - shipbot_shared_token:/app/shipbot-token:ro
     networks:
       default: {}
       dce-webhook-relay:
@@ -113,6 +115,9 @@ services:
 volumes:
   pg_data:
   test_bot_token_data:
+  shipbot_shared_token:
+    external: true
+    name: dce_shipbot_shipbot_token_data
 
 networks:
   default: {}

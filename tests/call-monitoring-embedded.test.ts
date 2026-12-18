@@ -117,11 +117,46 @@ test('token provider reads only Test Bot local memory and never calls an assumed
 });
 
 
+
+test('shared Shipbot token is re-read on every call and never falls back to Test Bot RAM', async () => {
+  const { mkdtempSync, rmSync, writeFileSync, unlinkSync } = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'shared-zalo-token-'));
+  const file = path.join(directory, '.zalo_token.json');
+  const previousPath = process.env.ZALO_SHARED_TOKEN_CACHE_FILE;
+  const previousToken = tokenState.currentZaloAccessToken;
+  try {
+    process.env.ZALO_SHARED_TOKEN_CACHE_FILE = file;
+    tokenState.currentZaloAccessToken = 'stale-test-bot-token';
+    writeFileSync(file, JSON.stringify({ access_token: 'fresh-token-one', refresh_token: 'ignored-refresh' }));
+    assert.equal(await getPortalAccessToken(), 'fresh-token-one');
+    writeFileSync(file, JSON.stringify({ access_token: 'fresh-token-two' }));
+    assert.equal(await getPortalAccessToken(), 'fresh-token-two');
+    for (const invalid of ['{', JSON.stringify({ access_token: '' }), JSON.stringify({ refresh_token: 'not-used' })]) {
+      writeFileSync(file, invalid);
+      await assert.rejects(getPortalAccessToken(), /ZALO_SHARED_ACCESS_TOKEN_UNAVAILABLE/u);
+    }
+    unlinkSync(file);
+    await assert.rejects(getPortalAccessToken(), /ZALO_SHARED_ACCESS_TOKEN_UNAVAILABLE/u);
+    const { refreshZaloAccessToken } = await import('../src/modules/zalo/token-manager');
+    assert.equal(await refreshZaloAccessToken('manual_refresh'), null);
+  } finally {
+    if (previousPath === undefined) delete process.env.ZALO_SHARED_TOKEN_CACHE_FILE;
+    else process.env.ZALO_SHARED_TOKEN_CACHE_FILE = previousPath;
+    tokenState.currentZaloAccessToken = previousToken;
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('embedded Compose reuses Call Monitoring data and log directories from the standalone service', () => {
   const compose = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8');
   assert.match(compose, /\.\/call-monitoring-service\/data:\/app\/data/u);
   assert.match(compose, /\.\/call-monitoring-service\/logs:\/app\/logs/u);
   assert.doesNotMatch(compose, /call_monitoring_(?:data|logs):/u);
+  assert.match(compose, /ZALO_SHARED_TOKEN_CACHE_FILE: \/app\/shipbot-token\/\.zalo_token\.json/u);
+  assert.match(compose, /shipbot_shared_token:\/app\/shipbot-token:ro/u);
+  assert.match(compose, /shipbot_shared_token:\s+external: true\s+name: dce_shipbot_shipbot_token_data/u);
 });
 
 

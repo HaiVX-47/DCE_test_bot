@@ -96,12 +96,19 @@ test('shared token manager persists one coherent pair and reports partial outcom
 
   await t.test('refresh remains locked until ownership is explicitly confirmed', async () => {
     let oauthCalls = 0;
+    const previousSharedCacheFile = process.env.ZALO_SHARED_TOKEN_CACHE_FILE;
+    process.env.ZALO_SHARED_TOKEN_CACHE_FILE = path.join(tempDir, 'shipbot-read-only-token.json');
     manager.configureTokenRefreshFetch(async () => {
       oauthCalls++;
       return new Response('{}');
     });
-    assert.equal(await manager.refreshZaloAccessToken('manual_refresh'), null);
-    assert.equal(oauthCalls, 0);
+    try {
+      assert.equal(await manager.refreshZaloAccessToken('manual_refresh'), null);
+      assert.equal(oauthCalls, 0);
+    } finally {
+      if (previousSharedCacheFile === undefined) delete process.env.ZALO_SHARED_TOKEN_CACHE_FILE;
+      else process.env.ZALO_SHARED_TOKEN_CACHE_FILE = previousSharedCacheFile;
+    }
   });
 
   databaseState.dbPool = null;

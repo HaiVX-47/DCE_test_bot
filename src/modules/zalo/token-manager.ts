@@ -114,7 +114,7 @@ export async function refreshZaloAccessToken(
   source: RefreshSource = 'scheduled_refresh',
   rejectedToken?: string
 ): Promise<string | null> {
-  if (!allowRefresh) return null;
+  if (process.env.ZALO_SHARED_TOKEN_CACHE_FILE?.trim() || !allowRefresh) return null;
   if (refreshInFlight) return refreshInFlight;
   refreshInFlight = withTokenMutationLock(async () => {
     if (rejectedToken && tokenState.currentZaloAccessToken &&
@@ -201,7 +201,7 @@ async function performRefresh(source: RefreshSource): Promise<string | null> {
 }
 
 export function startTokenRefreshJob(): void {
-  if (!allowRefresh || refreshTimer) return;
+  if (process.env.ZALO_SHARED_TOKEN_CACHE_FILE?.trim() || !allowRefresh || refreshTimer) return;
   refreshTimer = setInterval(() => {
     if (sharedSyncState() !== 'SYNCED' || !tokenState.lastTokenRefreshTimestamp) return;
     const hours = (Date.now() - tokenState.lastTokenRefreshTimestamp) / 3_600_000;
