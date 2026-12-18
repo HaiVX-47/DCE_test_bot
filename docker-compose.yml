@@ -49,6 +49,7 @@ services:
       SEND_LEDGER_FILE: /app/data/send-ledger.jsonl
       ZBS_TOKEN_CACHE_FILE: /app/data/zbs-tokens.json
       CALL_MONITORING_LOGS_DIR: /app/logs
+      EXPRESS_BASIC_QUOTE_WORKFLOW_FILE: /app/data/express-basic-quote-workflows.json
     volumes:
       - type: bind
         source: ./call-monitoring-service/.env

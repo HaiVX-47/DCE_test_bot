@@ -27,6 +27,7 @@ import { loadCallMonitoringConfig } from './src/modules/call-monitoring/config';
 import { loadTokenCache, startTokenRefreshJob, stopTokenRefreshJob } from './src/modules/zalo/token-manager';
 import { configurePortalTokenWriter, restoreSharedTokenStatus, sharedTokenStatus, updateSharedTokens, type SharedTokenPair } from './src/modules/zalo/shared-token-manager';
 import { tokenState } from './src/modules/zalo/state';
+import { quoteWorkflow } from './src/chatbot/express-basic/quote-workflow/service';
 async function main() {
   validateConfiguration();
   if (databaseEnabled) {
@@ -36,6 +37,7 @@ async function main() {
   loadTokenCache();
   restoreSharedTokenStatus();
   loadSessionsCache();
+  quoteWorkflow.load();
   const callMonitoringConfig = loadCallMonitoringConfig();
   const callMonitoring = createCallMonitoringService({
     config: callMonitoringConfig,
@@ -106,6 +108,7 @@ async function main() {
   startHumanPauseCleanup();
   const server = app.listen(port, host, () => {
     console.log(`[dev_bot] http://${host}:${port} | Zalo live=${liveZalo} | token=${tokenMode} | DB=${Boolean(databaseState.dbPool)}`);
+    quoteWorkflow.start();
     startTokenRefreshJob();
     void callMonitoring.start().catch(error => {
       console.error('[Call Monitoring] Startup failed:', error?.message || error);
@@ -120,6 +123,7 @@ async function main() {
     server.close(() => {
       void (async () => {
         await callMonitoring.stop();
+        quoteWorkflow.stop();
         stopTokenRefreshJob();
         if (databaseState.dbPool) await databaseState.dbPool.end();
         clearTimeout(forceExit);

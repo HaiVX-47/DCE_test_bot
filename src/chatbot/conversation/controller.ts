@@ -20,6 +20,8 @@ import { buildGeminiFailureReply } from '../express-basic/failure-reply';
 import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, replaceClosedSessionWithNewOrder, resetZaloSession, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { expressDraftToCrmInfo } from '../express-basic/crm-adapter';
+import { getCurrentValidation } from '../express-basic/pricing/service';
+import { quoteWorkflow } from '../express-basic/quote-workflow/service';
 import { acknowledgeFlowDelivery } from '../express-basic/flow';
 import { routeTestMessage } from './test-controller';
 import type { AITrace } from '../../shared/types';
@@ -315,6 +317,7 @@ export async function handleZaloConversationEvent(
         }
 
         const historyLength = expressSession.history.length;
+        const beforeShippingDraft = structuredClone(expressSession.draft);
         const working = structuredClone(expressSession);
         const result = await (dependencies.processExpressBasic || processExpressBasic)(working, userText, undefined, {
           channel: 'ZALO',
@@ -344,6 +347,10 @@ export async function handleZaloConversationEvent(
           working.updatedAt = Date.now();
           if (result.newOrder && expressSession.status === 'CLOSED') expressSession = replaceClosedSessionWithNewOrder(expressSession, working);
           else commitSessionChanges(expressSession, working);
+          const changedShippingFields = (['pickup', 'destination', 'items', 'deliveryTime'] as const)
+            .filter((field) => JSON.stringify(beforeShippingDraft[field]) !== JSON.stringify(expressSession.draft[field]));
+          void quoteWorkflow.updateDraft(expressSession, changedShippingFields, getCurrentValidation(expressSession).status === 'VALID')
+            .catch((error) => logZaloEvent('error', `[QUOTE_WORKFLOW_UPDATE_FAILED] session=${expressSession.sessionId} reason=${error?.message || 'unknown'}`));
           const fallbackReply = buildGeminiFailureReply(expressSession);
           session.history.push({ role: 'user', content: userText });
           session.currentInfo = expressDraftToCrmInfo(expressSession.draft);
@@ -413,6 +420,13 @@ export async function handleZaloConversationEvent(
         session.currentInfo = expressDraftToCrmInfo(expressSession.draft);
         session.lastActive = Date.now();
         saveSessionsCache();
+
+        if (!(pauseReason && spam.isSpam)) {
+          const changedShippingFields = (['pickup', 'destination', 'items', 'deliveryTime'] as const)
+            .filter((field) => JSON.stringify(beforeShippingDraft[field]) !== JSON.stringify(expressSession.draft[field]));
+          void quoteWorkflow.updateDraft(expressSession, changedShippingFields, getCurrentValidation(expressSession).status === 'VALID')
+            .catch((error) => logZaloEvent('error', `[QUOTE_WORKFLOW_UPDATE_FAILED] session=${expressSession.sessionId} reason=${error?.message || 'unknown'}`));
+        }
 
         if (pauseReason) {
           pauseConversation(session, pauseReason);

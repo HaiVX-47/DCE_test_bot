@@ -8,12 +8,12 @@ import type { ExpressBasicAnalysis, ExpressBasicResponse, ExpressBasicSession, E
 import { EXPRESS_BASIC_GEMINI_1_SCHEMA, EXPRESS_BASIC_GEMINI_1_SYSTEM, EXPRESS_BASIC_GEMINI_2_5_SCHEMA, EXPRESS_BASIC_GEMINI_2_5_SYSTEM, EXPRESS_BASIC_GEMINI_2_SCHEMA, EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_3_SCHEMA, EXPRESS_BASIC_GEMINI_3_SYSTEM, EXPRESS_BASIC_GEMINI_4_SCHEMA, EXPRESS_BASIC_GEMINI_4_SYSTEM, getExpressBasicBusinessKnowledge } from './prompt';
 import { EXPRESS_REPLIES } from './rules';
 import { invalidateFormToken } from './session';
-import { sendExpressBasicOpsNotification, type OpsMessageSender } from './ops-notification';
+import type { OpsMessageSender } from './ops-notification';
 import { createEmptyDraft, clearResolvedPendingUpdateIssues, isCompletenessBlockingIssue, rememberPendingUpdateIssues, updateDraft } from './draft';
 import { resolveExpressBasicAddress } from './info/address';
 import { validateContactAnalysis, validateFinalResponse, validateShippingAnalysis, validateShippingConfirmation, type IgnoredGeminiField } from './validator';
 import { formatVietnamCurrentDateTime, GEMINI_TIME_VALIDATOR_TIMEZONE, validateDeliveryTime } from './time-validator';
-import { buildGeminiQuoteContext, getCurrentValidation, getValidCurrentQuote, isPriceInquiry, maybeGenerateQuote, toPublicQuote } from './pricing/service';
+import { buildGeminiQuoteContext, getCurrentValidation, getValidCurrentQuote, isPriceInquiry, toPublicQuote } from './pricing/service';
 import type { QuoteRecord } from './pricing/types';
 import { canCollectContacts, ensureFlow, getCurrentRoute, parseExactPriceAcceptance, parseExactShippingConfirmation, resetShippingFlow, setFlowStage } from './flow';
 import { normalizeFormWeight } from '../../modules/forms/express/validator';
@@ -306,25 +306,10 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       steps.push({ node: 'shipping_confirmation_result', status: 'skip', reason: 'CURRENT_SHIPPING_INVALID' });
       return appendHistoryAndResponse(EXPRESS_REPLIES.informationRejected, 'rule', 'RULE_BASE', validation);
     }
-    const wasConfirmed = flow.confirmedShippingVersion === session.draftVersion;
     flow.confirmedShippingVersion = session.draftVersion;
     flow.stage = 'WAITING_QUOTE';
-    const quoteResult = maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: session.quoteHistory.at(-1)?.draftVersion !== session.draftVersion });
-    steps.push(...quoteResult.traceSteps);
-    const quote = quoteResult.quote;
-    steps.push({ node: 'pricing', status: quote?.status === 'SUCCESS' ? 'ok' : quote?.status === 'ERROR' ? 'error' : 'info', reason: quote ? 'QUOTE_AFTER_CONFIRMED_SHIPPING' : 'QUOTE_NOT_CREATED', detail: { quoteVersion: quote?.quoteVersion ?? null, quoteStatus: quote?.status ?? null, draftVersion: session.draftVersion } });
-    if (!wasConfirmed) {
-      const notification = await sendExpressBasicOpsNotification(session, quote, options.opsMessageSender);
-      steps.push({ node: 'ops_notification', status: notification.status, reason: 'SHIPPING_CONFIRMED', detail: safeDetail({ mode: notification.mode, recipientCount: notification.recipientCount, sentCount: notification.sentCount, failedCount: notification.failedCount, duplicateSuppressed: notification.duplicateSuppressed }) });
-    }
-    if (quote?.status === 'SUCCESS') {
-      const reply = [quote.reply, '', 'Anh/chị có đồng ý với mức giá trên không ạ?', '1. Đồng ý', '2. Không đồng ý'].join('\n');
-      deliveryTransition = { type: 'QUOTE', draftVersion: session.draftVersion, quoteVersion: quote.quoteVersion };
-      steps.push({ node: 'quote_delivery', status: 'info', reason: 'QUOTE_AWAITING_OUTBOUND_ACK', detail: { quoteVersion: quote.quoteVersion, draftVersion: session.draftVersion } });
-      return appendHistoryAndResponse(reply, 'rule', 'RULE_BASE', validation, quote, 'QUOTE_GENERATED_AFTER_SHIPPING_CONFIRMATION');
-    }
-    flow.stage = 'WAITING_QUOTE';
-    return appendHistoryAndResponse(quote?.reply || EXPRESS_REPLIES.fallback, quote?.status === 'ERROR' ? 'error' : 'rule', 'RULE_BASE', validation, quote, 'QUOTE_NOT_AVAILABLE');
+    steps.push({ node: 'quote_workflow', status: 'info', reason: 'SHIPPING_CONFIRMED_WAITING_FOR_AUTOMATED_WORKFLOW', detail: { draftVersion: session.draftVersion } });
+    return appendHistoryAndResponse('Dạ, thông tin vận chuyển đã được xác nhận. Em đang chuyển yêu cầu để tìm báo giá phù hợp và sẽ phản hồi anh/chị sau ạ.', 'rule', 'RULE_BASE', validation);
   };
 
   try {
@@ -523,12 +508,9 @@ export async function processExpressBasic(session: ExpressBasicSession, message:
       const input = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, acceptedFields, rejectedFields, missingFields: validation.rejected.map((issue) => issue.field), shippingComplete, currentQuote: null, quoteHistory: session.quoteHistory.slice(-5) };
       reply = await callFinalReply('GEMINI_2', EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_2_SCHEMA, input);
     } else if (shippingComplete && flow.confirmedShippingVersion === session.draftVersion && analysis.requestQuote) {
-      const quoteResult = maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: session.quoteHistory.at(-1)?.draftVersion !== session.draftVersion });
-      steps.push(...quoteResult.traceSteps); quote = quoteResult.quote;
-      if (quote?.status === 'SUCCESS') { reply = [quote.reply, '', 'Anh/chị có đồng ý với mức giá trên không ạ?', '1. Đồng ý', '2. Không đồng ý'].join('\n'); deliveryTransition = { type: 'QUOTE', draftVersion: session.draftVersion, quoteVersion: quote.quoteVersion }; }
-      else reply = quote?.reply || EXPRESS_REPLIES.fallback;
-      replySource = 'RULE_BASE'; source = quote?.status === 'ERROR' ? 'error' : 'rule';
-      steps.push({ node: 'pricing', status: quote?.status === 'SUCCESS' ? 'ok' : 'info', reason: 'EXPLICIT_REQUOTE_AFTER_CONFIRMATION', detail: { quoteVersion: quote?.quoteVersion ?? null, quoteStatus: quote?.status ?? null } });
+      reply = 'Dạ, yêu cầu báo giá đang được xử lý. Em sẽ phản hồi anh/chị khi có kết quả ạ.';
+      replySource = 'RULE_BASE'; source = 'rule';
+      steps.push({ node: 'quote_workflow', status: 'info', reason: 'QUOTE_REQUEST_WAITING_FOR_AUTOMATED_WORKFLOW', detail: { draftVersion: session.draftVersion } });
     } else if (shippingComplete && shippingEditNeedsClarification && !draftUpdate.changedFields.length && !Object.keys(addressUpdates).length) {
       const quoteContext = buildGeminiQuoteContext(session);
       const input = { message, history, businessKnowledge: getExpressBasicBusinessKnowledge(), currentDraft: session.draft, acceptedFields, rejectedFields, missingFields: [], shippingComplete: true, currentQuote: quoteContext.currentQuote, quoteHistory: quoteContext.quoteHistory, requestQuote: false, stopRequested: false, clarificationNeeded: 'CUSTOMER_REQUESTED_SHIPPING_EDIT_WITHOUT_DETAILS' };

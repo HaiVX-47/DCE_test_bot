@@ -18,6 +18,8 @@ REF. DOC/
 # Local editor and Express playground session artifacts
 *.swp
 .express_agent_sessions.json
+.express_basic_quote_workflows.json
+.express_basic_quote_workflows.json.tmp
 
 # Call Monitoring private runtime files
 call-monitoring-service/.env

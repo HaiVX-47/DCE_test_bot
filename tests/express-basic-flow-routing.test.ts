@@ -7,7 +7,7 @@ import { createEmptyDraft, updateDraft } from '../src/chatbot/express-basic/draf
 import { clearExpressBasicSessionsForTests, getOrCreateSession } from '../src/chatbot/express-basic/session';
 import { EXPRESS_BASIC_GEMINI_1_SYSTEM, EXPRESS_BASIC_GEMINI_2_5_SYSTEM, EXPRESS_BASIC_GEMINI_2_SYSTEM, EXPRESS_BASIC_GEMINI_3_SYSTEM, EXPRESS_BASIC_GEMINI_4_SYSTEM } from '../src/chatbot/express-basic/prompt';
 import { GEMINI_TIME_VALIDATOR_SYSTEM } from '../src/chatbot/express-basic/time-validator';
-import { getValidCurrentQuote } from '../src/chatbot/express-basic/pricing/service';
+import { getValidCurrentQuote, maybeGenerateQuote } from '../src/chatbot/express-basic/pricing/service';
 import type { ExpressBasicSession, ExpressShippingAnalysis } from '../src/chatbot/express-basic/types';
 import type { ModelCall } from '../src/chatbot/services/gemini-client';
 
@@ -75,7 +75,7 @@ test('incomplete shipping uses Gemini 1, backend validation, then Gemini 2', asy
   clearExpressBasicSessionsForTests();
 });
 
-test('complete shipping waits for delivered confirmation; natural confirmation uses Gemini 2.5 and quote waits for delivery ack', async () => {
+test('complete shipping waits for delivered confirmation; natural confirmation leaves pricing to the delayed workflow', async () => {
   clearExpressBasicSessionsForTests();
   const session = completeSession('flow-confirm-quote');
   const firstCalls: string[] = [];
@@ -89,16 +89,11 @@ test('complete shipping waits for delivered confirmation; natural confirmation u
   const confirmCalls: string[] = [];
   const quote = await processExpressBasic(session, 'Vâng, thông tin chính xác', scriptedCall({ GEMINI_2_5: { decision: 'CONFIRMED' } }, confirmCalls));
   assert.deepEqual(confirmCalls, ['GEMINI_2_5']);
-  assert.equal(quote.deliveryTransition?.type, 'QUOTE');
-  assert.equal(quote.quote?.status, 'SUCCESS');
-  assert.equal(session.quoteHistory.length, 1);
+  assert.equal(quote.deliveryTransition, undefined);
+  assert.equal(quote.quote, undefined);
+  assert.equal(quote.stage, 'WAITING_QUOTE');
+  assert.equal(session.quoteHistory.length, 0);
   assert.equal(getCurrentRoute(session), 'A');
-  assert.equal(session.quoteDelivery[String(quote.quoteVersion)], undefined);
-
-  acknowledgeFlowDelivery(session, quote.deliveryTransition);
-  assert.equal(session.quoteDelivery[String(quote.quoteVersion)], 'SENT');
-  assert.equal(session.flow?.stage, 'WAITING_PRICE_ACCEPTANCE');
-  assert.equal(getCurrentRoute(session), 'B');
   clearExpressBasicSessionsForTests();
 });
 
@@ -106,10 +101,13 @@ test('exact confirmation bypasses Gemini 2.5 and exact quote acceptance enables 
   clearExpressBasicSessionsForTests();
   const session = completeSession('flow-exact-accept');
   session.flow = { stage: 'WAITING_SHIPPING_CONFIRMATION', confirmationVersion: session.draftVersion, confirmedShippingVersion: null, acceptedQuoteVersion: null };
-  const quote = await processExpressBasic(session, '1', scriptedCall({ GEMINI_2_5: { decision: 'UNCLEAR' } }));
-  assert.equal(quote.deliveryTransition?.type, 'QUOTE');
-  assert.equal(quote.aiTrace?.steps.some((step) => step.node === 'gemini_2_5_confirmation'), false);
-  acknowledgeFlowDelivery(session, quote.deliveryTransition);
+  const confirmation = await processExpressBasic(session, '1', scriptedCall({ GEMINI_2_5: { decision: 'UNCLEAR' } }));
+  assert.equal(confirmation.deliveryTransition, undefined);
+  assert.equal(confirmation.aiTrace?.steps.some((step) => step.node === 'gemini_2_5_confirmation'), false);
+  const quote = maybeGenerateQuote(session, { source: 'CHAT' }).quote!;
+  session.quoteDelivery[String(quote.quoteVersion)] = 'SENT';
+  session.flow!.stage = 'WAITING_PRICE_ACCEPTANCE';
+  session.flow!.confirmedShippingVersion = session.draftVersion;
 
   const calls: string[] = [];
   const accepted = await processExpressBasic(session, '1', scriptedCall({ GEMINI_4: { reply: 'Dạ, anh/chị cho em xin tên và số điện thoại người gửi, người nhận ạ.' } }, calls));
@@ -193,12 +191,14 @@ test('six-turn conversation confirms shipping before quote, accepts price before
   const quote = await processExpressBasic(session, '1', async () => {
     throw new Error('exact shipping confirmation must not call Gemini');
   });
-  assert.equal(quote.quote?.status, 'SUCCESS');
-  assert.equal(quote.deliveryTransition?.type, 'QUOTE');
-  assert.equal(session.quoteHistory.length, 1);
+  assert.equal(quote.quote, undefined);
+  assert.equal(quote.deliveryTransition, undefined);
+  assert.equal(session.quoteHistory.length, 0);
+  const delayedQuote = maybeGenerateQuote(session, { source: 'CHAT' }).quote!;
+  session.quoteDelivery[String(delayedQuote.quoteVersion)] = 'SENT';
+  session.flow!.confirmedShippingVersion = session.draftVersion;
+  session.flow!.stage = 'WAITING_PRICE_ACCEPTANCE';
   assert.equal(session.draft.senderPhone, null);
-  acknowledgeFlowDelivery(session, quote.deliveryTransition);
-  assert.equal(session.flow?.stage, 'WAITING_PRICE_ACCEPTANCE');
   assert.equal(getCurrentRoute(session), 'B');
 
   const accepted = await processExpressBasic(session, 'Đồng ý với mức giá này.', scriptedCall({
@@ -207,7 +207,7 @@ test('six-turn conversation confirms shipping before quote, accepts price before
   }));
   assert.equal(accepted.route, 'B');
   assert.equal(session.flow?.stage, 'COLLECTING_CONTACTS');
-  assert.equal(session.flow?.acceptedQuoteVersion, quote.quoteVersion);
+  assert.equal(session.flow?.acceptedQuoteVersion, delayedQuote.quoteVersion);
   assert.equal(session.quoteHistory.length, 1);
   assert.equal(session.draft.senderPhone, null);
 

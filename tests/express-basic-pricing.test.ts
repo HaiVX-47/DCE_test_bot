@@ -86,7 +86,7 @@ test('a valid data edit generates the next quote version', () => {
   clearExpressBasicSessionsForTests();
 });
 
-test('ADD after a delivered quote preserves old cargo, confirms the new draft, then reprices after confirmation', async () => {
+test('ADD after a delivered quote preserves old cargo and leaves repricing to the delayed workflow', async () => {
   clearExpressBasicSessionsForTests();
   const session = readySession('quote-add-item');
   session.draft.items = [{ id: 'fruit-5kg', name: 'Hoa quả', quantity: 1, weight: 5, weightUnit: 'kg', dimensions: null }];
@@ -113,10 +113,13 @@ test('ADD after a delivered quote preserves old cargo, confirms the new draft, t
   assert.equal(session.quoteHistory.length, 1);
   assert.equal(response.deliveryTransition?.type, 'SHIPPING_CONFIRMATION');
   acknowledgeFlowDelivery(session, response.deliveryTransition);
-  const repriced = await processExpressBasic(session, '1', async () => { throw new Error('exact confirmation must not call Gemini'); });
-  assert.equal(repriced.quoteVersion, 2);
-  assert.equal(repriced.quote?.status, 'SUCCESS');
-  assert.equal(repriced.deliveryTransition?.type, 'QUOTE');
+  const confirmation = await processExpressBasic(session, '1', async () => { throw new Error('exact confirmation must not call Gemini'); });
+  assert.equal(confirmation.quoteVersion, undefined);
+  assert.equal(confirmation.deliveryTransition, undefined);
+  assert.equal(session.quoteHistory.length, 1);
+  const repriced = maybeGenerateQuote(session, { source: 'CHAT', forceRefresh: true }).quote;
+  assert.equal(repriced?.quoteVersion, 2);
+  assert.equal(repriced?.status, 'SUCCESS');
   clearExpressBasicSessionsForTests();
 });
 
@@ -148,7 +151,7 @@ test('quantity-only draft change increments version and passes group total weigh
   clearExpressBasicSessionsForTests();
 });
 
-test('six-turn item-operation regression requires shipping confirmation before every quote', async () => {
+test('six-turn item-operation regression confirms each shipping edit without generating a quote inline', async () => {
   clearExpressBasicSessionsForTests();
   const session = getOrCreateSession('item-operation-six-turn-regression');
   const turns = [
@@ -200,14 +203,13 @@ test('six-turn item-operation regression requires shipping confirmation before e
       assert.equal(total, expectedWeights[index]);
       acknowledgeFlowDelivery(session, result.deliveryTransition);
       const quoteResponse = await processExpressBasic(session, '1', async () => { throw new Error('exact confirmation must not call Gemini'); });
-      assert.equal(session.quoteHistory.length, beforeQuoteCount + 1);
-      assert.equal(quoteResponse.quoteVersion, index + 1);
-      assert.equal(quoteResponse.quote?.source, 'CHAT');
-      acknowledgeFlowDelivery(session, quoteResponse.deliveryTransition);
+      assert.equal(session.quoteHistory.length, beforeQuoteCount);
+      assert.equal(quoteResponse.quoteVersion, undefined);
+      assert.equal(quoteResponse.deliveryTransition, undefined);
     } else {
       assert.match(result.reply, /9 kg/u);
-      assert.equal(result.quoteVersion, 5, 'the existing current quote may be included in the inquiry reply');
-      assert.equal(result.quote?.quoteVersion, 5);
+      assert.equal(result.quoteVersion, undefined, 'the delayed workflow has not generated a quote in this isolated session');
+      assert.equal(result.quote, undefined);
       assert.equal(result.draftVersion, beforeVersion);
       assert.equal(session.quoteHistory.length, beforeQuoteCount, 'INQUIRY must not create a new quote');
     }
@@ -216,8 +218,7 @@ test('six-turn item-operation regression requires shipping confirmation before e
     { name: 'Hoa quả', weight: 7, weightUnit: 'kg' },
     { name: 'Giấy', weight: 2, weightUnit: 'kg' },
   ]);
-  assert.deepEqual(session.quoteHistory.map((quote) => quote.quoteVersion), [1, 2, 3, 4, 5]);
-  assert.equal(session.quoteHistory.filter((quote) => quote.source === 'CHAT').length, 5);
+  assert.deepEqual(session.quoteHistory, []);
   clearExpressBasicSessionsForTests();
 });
 

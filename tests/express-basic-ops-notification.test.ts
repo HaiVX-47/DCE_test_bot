@@ -289,7 +289,7 @@ test('formatter omits unrecorded optional customer and note fields', () => {
   assert.doesNotMatch(text, /📝 Ghi chú:/u);
 });
 
-test('Express Basic sends Ops notice only after delivered shipping confirmation', async () => {
+test('Express Basic leaves Ops notification to the independent delayed quote workflow', async () => {
   const db = installOpsAccounts(['linked-ops-user']);
   const oldRoutes = pricingState.activeStandardRoutes;
   pricingState.activeStandardRoutes = [];
@@ -333,9 +333,8 @@ test('Express Basic sends Ops notice only after delivered shipping confirmation'
 
     acknowledgeFlowDelivery(session, first.deliveryTransition);
     await processExpressBasic(session, '1', modelCall, options);
-    assert.equal(sent.length, 1);
-    assert.match(sent[0], /^⚠️ ĐÂY CHỈ LÀ TEST – KHÔNG XỬ LÝ ĐƠN HÀNG/u);
-    assert.equal(session.opsNotification?.status, 'SENT');
+    assert.equal(sent.length, 0);
+    assert.equal(session.opsNotification, undefined);
 
     const repeatedAnalysis: ExpressBasicAnalysis = {
       ...analysis,
@@ -344,7 +343,7 @@ test('Express Basic sends Ops notice only after delivered shipping confirmation'
     };
     const replayCall: ModelCall = async () => ({ value: repeatedAnalysis, detail: {} });
     await processExpressBasic(session, 'Tôi đã gửi thông tin rồi', replayCall, options);
-    assert.equal(sent.length, 1);
+    assert.equal(sent.length, 0);
   } finally {
     db.restore();
     pricingState.activeStandardRoutes = oldRoutes;

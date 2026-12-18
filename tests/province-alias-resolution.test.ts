@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resolveProvinceFromAddress } from '../src/shared/data/vnAdministrative';
 import { processExpressBasic } from '../src/chatbot/express-basic/service';
+import { maybeGenerateQuote } from '../src/chatbot/express-basic/pricing/service';
 import { EXPRESS_BASIC_FINAL_SYSTEM, EXPRESS_BASIC_SYSTEM } from '../src/chatbot/express-basic/prompt';
 import { GEMINI_TIME_VALIDATOR_SYSTEM } from '../src/chatbot/express-basic/time-validator';
 import { PROVINCE_EXTRACTION_SYSTEM } from '../src/chatbot/express-basic/info/province-extractor';
@@ -91,5 +92,7 @@ test('short alias ambiguity falls through Province Extractor and prices Hải Ph
   assert.equal(result.deliveryTransition?.type, 'SHIPPING_CONFIRMATION');
   acknowledgeFlowDelivery(session, result.deliveryTransition);
   const quote = await processExpressBasic(session, '1', model, { channel: 'WEB_TEST' });
-  assert.ok(quote.quoteVersion && quote.quoteVersion > 0);
+  assert.equal(quote.quoteVersion, undefined, 'shipping confirmation no longer creates a quote inline');
+  const delayedQuote = maybeGenerateQuote(session, { source: 'CHAT' }).quote;
+  assert.ok(delayedQuote?.quoteVersion && delayedQuote.quoteVersion > 0);
 });

@@ -3,6 +3,7 @@ import { normalizeZaloId } from '../../../modules/zalo/event-classifier';
 import { zaloUserSessions } from '../state';
 import { inMemoryCustomers } from '../../../modules/customer/state';
 import { ensureActiveChatSession, saveSessionsCache } from '../service';
+import { quoteWorkflow } from '../../express-basic/quote-workflow/service';
 import { logZaloEvent } from '../../../modules/zalo/events';
 import { recordCrmInteraction } from '../../../modules/customer/service';
 import { HUMAN_PAUSE_MS, getHumanPauseUntil, setHumanPauseUntil } from './pause';
@@ -106,6 +107,7 @@ export async function handleOAIntervention(event: OAAdminIntervention): Promise<
     humanTakeoverBy: 'Tư vấn viên (Zalo OA)',
     linkedIds: customerIds,
   });
+  await quoteWorkflow.cancel(String(session.sessionId || ''));
   const pausedUntil = Math.max(requestedDeadline, await getHumanPauseUntil(customerIds) || 0);
   const paused = pausedUntil > now;
   session.humanTakeover = paused;
