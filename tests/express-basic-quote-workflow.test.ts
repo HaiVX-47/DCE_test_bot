@@ -1,7 +1,12 @@
+import './setup';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createEmptyDraft } from '../src/chatbot/express-basic/draft';
 import { createQuoteWorkflowService, QUOTE_WORKFLOW_WAIT_MS } from '../src/chatbot/express-basic/quote-workflow/service';
+import { routeTestMessage } from '../src/chatbot/conversation/test-controller';
+import { clearTestSessionsForTests, recordTestTrace, startTestSession } from '../src/chatbot/conversation/test-session';
+import { clearExpressBasicSessionsForTests, getOrCreateZaloSession } from '../src/chatbot/express-basic/session';
+import { quoteWorkflow } from '../src/chatbot/express-basic/quote-workflow/service';
 import type { QuoteWorkflowState } from '../src/chatbot/express-basic/quote-workflow/types';
 import type { ExpressBasicSession } from '../src/chatbot/express-basic/types';
 
@@ -80,6 +85,130 @@ test('runs OPS then SUPPLIER then one system quote at separate five-minute deadl
   assert.match(h.sends.at(-1)!.text, /Báo giá hệ thống/u);
   await h.service.runDue(supplierDeadline + QUOTE_WORKFLOW_WAIT_MS * 2);
   assert.equal(h.sends.filter((sent) => /Báo giá hệ thống/u.test(sent.text)).length, 1);
+});
+
+test('TEST workflow sends all three stages only to its owner and runs with fake deadlines while live sending is disabled', async () => {
+  const previousOpen = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
+  clearTestSessionsForTests();
+  clearExpressBasicSessionsForTests();
+  let now = 5_000;
+  let saved: QuoteWorkflowState[] = [];
+  let opsLookups = 0;
+  let supplierLookups = 0;
+  const sent: Array<{ userId: string; purpose: string; text: string }> = [];
+  const sandbox = startTestSession({ oaId: 'oa-test-workflow', customerId: 'test-owner', recipientUserId: 'test-owner', aliases: ['test-owner'] }).session;
+  const session = getOrCreateZaloSession({
+    channel: 'ZALO', mode: 'TEST', oaId: sandbox.oaId, customerId: sandbox.customerId,
+    recipientUserId: sandbox.recipientUserId, conversationSessionId: sandbox.id,
+    customerAliases: sandbox.aliases, testExpiresAt: sandbox.expiresAt,
+  }, sandbox.aliases).session;
+  session.draft = validSession().draft;
+  session.draftVersion = 1;
+  session.validatedDeliveryTime = 'Sáng mai';
+  const service = createQuoteWorkflowService({
+    store: { load: () => structuredClone(saved), save: (states) => { saved = structuredClone(states); } },
+    now: () => now,
+    listOps: async () => { opsLookups++; return ['production-ops']; },
+    listSuppliers: async () => { supplierLookups++; return ['production-supplier']; },
+    send: async (userId, text, purpose) => { sent.push({ userId, text, purpose }); return { success: true }; },
+    isHumanTakenOver: async () => false,
+    isDraftValid: () => true,
+    createQuote: (state) => {
+      const quote = {
+        quoteVersion: 1, draftVersion: state.draftVersion, status: 'SUCCESS' as const, source: 'CHAT' as const,
+        draftSnapshot: structuredClone(state.draft), services: [], surcharges: [], changedFields: [],
+        reply: 'Báo giá hệ thống: 100.000 đồng', createdAt: now, expiresAt: null, pricingContextHash: 'test-only',
+      };
+      return { reply: quote.reply, quote };
+    },
+    recordTestEvent: (_state, event) => recordTestTrace(sandbox, {
+      source: 'CONTROL', deliveryStatus: event.deliveryStatus,
+      detail: { workflow: event.name, ...event.detail },
+    }),
+  });
+  try {
+    await service.updateDraft(session, [], false);
+    assert.equal(service.get(session.sessionId), undefined);
+    await service.updateDraft(session, [], true);
+    assert.match(sent[0].text, /^\[TEST OPS\]/u);
+    assert.equal(sent[0].userId, 'test-owner');
+    assert.equal(service.get(session.sessionId)?.status, 'WAITING_OPS');
+    assert.deepEqual(saved, [], 'TEST workflow state is not persisted with production workflow data');
+
+    const opsDeadline = service.get(session.sessionId)!.deadlineAt!;
+    now = opsDeadline;
+    await service.runDue(now);
+    assert.match(sent[1].text, /^\[TEST SUPPLIER\]/u);
+    assert.equal(sent[1].userId, 'test-owner');
+    const supplierDeadline = service.get(session.sessionId)!.deadlineAt!;
+    now = supplierDeadline;
+    await service.runDue(now);
+    assert.equal(sent[2].userId, 'test-owner');
+    assert.match(sent[2].text, /Báo giá hệ thống/u);
+    assert.deepEqual(sent.map((item) => item.purpose), ['AI_REPLY', 'AI_REPLY', 'AI_REPLY']);
+    assert.equal(opsLookups, 0);
+    assert.equal(supplierLookups, 0);
+    assert.equal(service.get(session.sessionId)?.status, 'SYSTEM_QUOTED');
+    assert.equal(session.quoteHistory.length, 1);
+    assert.equal(session.quoteDelivery['1'], 'SENT');
+    assert.equal(session.flow?.stage, 'WAITING_PRICE_ACCEPTANCE');
+    assert.ok(sandbox.traceEvents.some((event) => JSON.stringify(event.detail).includes('SYSTEM_QUOTE_SENT')));
+    assert.equal(sandbox.messages.filter((message) => message.role === 'model').length, 3);
+    await service.runDue(supplierDeadline + QUOTE_WORKFLOW_WAIT_MS * 2);
+    assert.equal(sent.length, 3);
+  } finally {
+    clearTestSessionsForTests();
+    clearExpressBasicSessionsForTests();
+    if (previousOpen === undefined) delete process.env.ZALO_TEST_OPEN;
+    else process.env.ZALO_TEST_OPEN = previousOpen;
+  }
+});
+
+test('TEST controller starts the quote workflow only after a successful unsuppressed draft commit', async () => {
+  const previousOpen = process.env.ZALO_TEST_OPEN;
+  process.env.ZALO_TEST_OPEN = 'true';
+  clearTestSessionsForTests();
+  clearExpressBasicSessionsForTests();
+  const oaId = `quote-controller-oa-${Date.now()}`;
+  const userId = `quote-controller-user-${Date.now()}`;
+  const sandbox = startTestSession({ oaId, customerId: userId, recipientUserId: userId, aliases: [userId] }).session;
+  const originalUpdateDraft = quoteWorkflow.updateDraft;
+  const originalCancelTestSession = quoteWorkflow.cancelTestSession;
+  const updates: Array<{ valid: boolean; fields: string[] }> = [];
+  const cancelled: string[] = [];
+  let suppress = false;
+  quoteWorkflow.updateDraft = (async (_session, fields, valid) => { updates.push({ fields: [...fields], valid }); }) as typeof quoteWorkflow.updateDraft;
+  quoteWorkflow.cancelTestSession = async (testSessionId) => { cancelled.push(testSessionId); };
+  try {
+    const dependencies = {
+      processExpressBasic: (async (working: ExpressBasicSession) => {
+        working.draft.pickup = '10 Đại Cồ Việt, Hà Nội';
+        working.draft.destination = '20 Bạch Đằng, Đà Nẵng';
+        working.draft.items = [{ id: 'cargo-1', name: 'Hồ sơ', quantity: 1, weight: 1, weightUnit: 'kg', dimensions: null }];
+        working.draft.deliveryTime = 'Sáng mai';
+        working.validatedDeliveryTime = 'Sáng mai';
+        working.draftVersion++;
+        return { architecture: 'EXPRESS_BASIC', intent: null, reply: '', formPath: null, formSent: false, closed: false, draft: working.draft, draftVersion: working.draftVersion, ...(suppress ? { suppressed: true } : {}) } as const;
+      }) as never,
+    };
+    await routeTestMessage({ oaId, customerId: userId, recipientUserId: userId, aliases: [userId], text: 'Đây là yêu cầu vận chuyển', messageId: 'quote-workflow-trigger' }, dependencies);
+    assert.equal(updates.length, 1);
+    assert.deepEqual(updates[0].fields.sort(), ['deliveryTime', 'destination', 'items', 'pickup']);
+    assert.equal(updates[0].valid, true);
+    suppress = true;
+    await routeTestMessage({ oaId, customerId: userId, recipientUserId: userId, aliases: [userId], text: 'bị suppress', messageId: 'quote-workflow-suppressed' }, dependencies);
+    assert.equal(updates.length, 1, 'suppressed processing must not schedule the quote workflow');
+    await routeTestMessage({ oaId, customerId: userId, recipientUserId: userId, aliases: [userId], text: '#endtest', messageId: 'quote-workflow-end' });
+    assert.deepEqual(cancelled, [sandbox.id]);
+  } finally {
+    quoteWorkflow.updateDraft = originalUpdateDraft;
+    quoteWorkflow.cancelTestSession = originalCancelTestSession;
+    clearTestSessionsForTests();
+    clearExpressBasicSessionsForTests();
+    if (previousOpen === undefined) delete process.env.ZALO_TEST_OPEN;
+    else process.env.ZALO_TEST_OPEN = previousOpen;
+  }
 });
 
 test('customer shipping changes reset current phase; invalid drafts pause and valid drafts resume in that phase', async () => {

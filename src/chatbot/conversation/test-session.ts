@@ -44,7 +44,13 @@ export interface TestSandboxSession {
 const sessions = new Map<string, TestSandboxSession>();
 const aliasIndex = new Map<string, string>();
 const expiryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const destroyListeners = new Set<(session: TestSandboxSession) => void>();
 const aliasKey = (oaId: string, customerId: string) => JSON.stringify([oaId, customerId]);
+
+export function onTestSessionDestroy(listener: (session: TestSandboxSession) => void): () => void {
+  destroyListeners.add(listener);
+  return () => destroyListeners.delete(listener);
+}
 
 export function isPublicTestEnabled(): boolean {
   return process.env.ZALO_TEST_OPEN === 'true';
@@ -129,6 +135,9 @@ export function startTestSession(input: { oaId: string; customerId: string; reci
 export function destroyTestSession(id: string): boolean {
   const session = sessions.get(id);
   if (!session) return false;
+  for (const listener of destroyListeners) {
+    try { listener(session); } catch { /* session cleanup must continue */ }
+  }
   sessions.delete(id);
   const timer = expiryTimers.get(id);
   if (timer) clearTimeout(timer);

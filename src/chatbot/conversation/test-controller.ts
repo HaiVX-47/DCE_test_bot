@@ -4,6 +4,8 @@ import { getLinkedZaloIds } from '../../modules/zalo/messaging/outbound-tracking
 import { sendTestScopedReply } from '../../modules/zalo/messaging/notifications/chatbot';
 import { processExpressBasic } from '../express-basic/service';
 import { buildGeminiFailureReply } from '../express-basic/failure-reply';
+import { getCurrentValidation } from '../express-basic/pricing/service';
+import { quoteWorkflow } from '../express-basic/quote-workflow/service';
 import { commitSessionChanges, getIdempotentResult, getOrCreateZaloSession, isCurrentSession, replaceClosedSessionWithNewOrder, storeIdempotentResult, withSessionLock } from '../express-basic/session';
 import type { ExpressSessionOwner } from '../express-basic/types';
 import { acknowledgeFlowDelivery } from '../express-basic/flow';
@@ -55,6 +57,7 @@ export async function routeTestMessage(
   if (command === '#endtest') {
     if (current) {
       invalidateConversationGeneration(safetyAliases(current));
+      await quoteWorkflow.cancelTestSession(current.id);
       destroyTestSession(current.id);
     }
     return true;
@@ -79,6 +82,7 @@ export async function routeTestMessage(
   await withKeyedSerialLock(testLocks, `test:${test.id}`, async () => {
     if (!isCurrentTestSession(test)) return;
     if (test.isPaused) {
+      await quoteWorkflow.cancelTestSession(test.id);
       if (input.messageId && test.processedCustomerMessageIds.includes(input.messageId)) return;
       if (input.messageId) {
         test.processedCustomerMessageIds.push(input.messageId);
@@ -104,6 +108,7 @@ export async function routeTestMessage(
     let detail: unknown;
     try {
       if (await humanPauseActive(test)) {
+        await quoteWorkflow.cancelTestSession(test.id);
         deliveryStatus = 'SUPPRESSED';
         detail = { reason: 'HUMAN_HANDOVER_ACTIVE' };
         return;
@@ -131,6 +136,7 @@ export async function routeTestMessage(
       const generation = getConversationGeneration(safetyAliases(test));
       const canContinue = async () => isCurrentTestSession(test) && isCurrentSession(expressSession) &&
         getConversationGeneration(safetyAliases(test)) === generation && !await humanPauseActive(test);
+      let pendingWorkflowUpdate: { sessionId: string; session: typeof expressSession; changedFields: string[] } | undefined;
 
       await withSessionLock(expressSession.sessionId, async () => {
         if (!await canContinue()) {
@@ -138,6 +144,7 @@ export async function routeTestMessage(
           detail = { reason: 'OUTBOUND_GUARD_OR_HUMAN_HANDOVER' };
           return;
         }
+        const beforeShippingDraft = structuredClone(expressSession.draft);
         const working = structuredClone(expressSession);
         const result = await (dependencies.processExpressBasic || processExpressBasic)(working, input.text, undefined, {
           channel: 'ZALO', deferTokenRegistry: true, shouldContinue: canContinue, receivedAt,
@@ -214,6 +221,9 @@ export async function routeTestMessage(
           detail = { reason: 'SESSION_EXPIRED_BEFORE_SEND' };
           return;
         }
+        const changedFields = (['pickup', 'destination', 'items', 'deliveryTime'] as const)
+          .filter((field) => JSON.stringify(beforeShippingDraft[field]) !== JSON.stringify(expressSession.draft[field]));
+        pendingWorkflowUpdate = { sessionId: expressSession.sessionId, session: expressSession, changedFields };
         if (!result.reply.trim() || !await canContinue()) {
           if (input.messageId) storeIdempotentResult(expressSession.sessionId, input.messageId, result);
           deliveryStatus = result.reply.trim() ? 'SUPPRESSED' : 'NOT_APPLICABLE';
@@ -245,6 +255,12 @@ export async function routeTestMessage(
         test.messages.push({ role: 'model', content: result.reply, timestamp: Date.now(), aiTrace: result.aiTrace });
         if (input.messageId) storeIdempotentResult(expressSession.sessionId, input.messageId, { ...result, formSent: expressSession.formSent });
       });
+      if (pendingWorkflowUpdate && pendingWorkflowUpdate.sessionId === expressSession.sessionId
+        && isCurrentTestSession(test) && !test.isPaused && await canContinue()) {
+        const valid = getCurrentValidation(pendingWorkflowUpdate.session).status === 'VALID';
+        void quoteWorkflow.updateDraft(pendingWorkflowUpdate.session, pendingWorkflowUpdate.changedFields, valid)
+          .catch((error) => console.warn(`[QUOTE_WORKFLOW_TEST_UPDATE_FAILED] test_session=${test.id} reason=${error?.message || 'unknown'}`));
+      }
     } catch (error) {
       deliveryStatus = 'NOT_SENT';
       detail = { reason: 'GEMINI_OR_PIPELINE_ERROR', error: error instanceof Error ? error.message : String(error) };

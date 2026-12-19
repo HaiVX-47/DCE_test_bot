@@ -9,9 +9,14 @@ import { getHumanPauseUntil } from '../../conversation/handover/pause';
 import { inMemoryCustomers } from '../../../modules/customer/state';
 import { findExistingConversationSession } from '../../conversation/service';
 import { getCurrentValidation, maybeGenerateQuote } from '../pricing/service';
-import { getSession, withSessionLock } from '../session';
+import { getSession, isCurrentSession, withSessionLock } from '../session';
 import { setFlowStage } from '../flow';
 import { saveSessionsCache } from '../../conversation/service';
+import { getConversationGeneration } from '../../conversation/locks';
+import { getTestSessionById, isCurrentTestSession, onTestSessionDestroy, recordTestTrace } from '../../conversation/test-session';
+import { sendTestScopedReply } from '../../../modules/zalo/messaging/notifications/chatbot';
+import type { TestSendContext } from '../../../modules/zalo/messaging/policy';
+import { getLinkedZaloIds } from '../../../modules/zalo/messaging/outbound-tracking';
 import type { ExpressBasicSession } from '../types';
 import type { ExpressBasicDraft, ExpressSessionOwner } from '../types';
 import type { QuoteRecord } from '../pricing/types';
@@ -24,10 +29,11 @@ type WorkflowDependencies = {
   now: () => number;
   listOps: () => Promise<string[]>;
   listSuppliers: () => Promise<string[]>;
-  send: (userId: string, text: string, purpose: 'BUSINESS_NOTIFICATION' | 'AI_REPLY') => Promise<{ success: boolean }>;
+  send: (userId: string, text: string, purpose: 'BUSINESS_NOTIFICATION' | 'AI_REPLY', state: QuoteWorkflowState, isCurrentWorkflow: () => boolean) => Promise<{ success: boolean }>;
   isHumanTakenOver: (state: QuoteWorkflowState) => Promise<boolean>;
   isDraftValid: (state: QuoteWorkflowState) => boolean;
   createQuote: (state: QuoteWorkflowState) => string | { reply: string; quote?: QuoteRecord };
+  recordTestEvent?: (state: QuoteWorkflowState, event: { name: string; detail: Record<string, unknown>; deliveryStatus: 'SENT' | 'NOT_SENT' | 'SUPPRESSED' | 'NOT_APPLICABLE' }) => void;
 };
 
 function workflowFilePath() {
@@ -120,7 +126,12 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
   const locks = new Map<string, Promise<void>>();
   let timer: ReturnType<typeof setInterval> | undefined;
 
-  const persist = () => dependencies.store.save([...states.values()]);
+  const persist = () => dependencies.store.save([...states.values()].filter((state) => state.owner.mode !== 'TEST'));
+  const recordEvent = (state: QuoteWorkflowState, name: string, detail: Record<string, unknown> = {}, deliveryStatus: 'SENT' | 'NOT_SENT' | 'SUPPRESSED' | 'NOT_APPLICABLE' = 'NOT_APPLICABLE') => {
+    if (state.owner.mode !== 'TEST') return;
+    console.info(`[QUOTE_WORKFLOW_TEST] session=${state.owner.conversationSessionId} event=${name}${detail.deadlineAt ? ` deadline=${detail.deadlineAt}` : ''}`);
+    dependencies.recordTestEvent?.(state, { name, detail, deliveryStatus });
+  };
   const withLock = async <T>(sessionId: string, task: () => Promise<T>): Promise<T> => {
     const prior = locks.get(sessionId) || Promise.resolve();
     let release!: () => void;
@@ -141,21 +152,27 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
       state.deadlineAt = null;
       state.updatedAt = dependencies.now();
       persist();
+      recordEvent(state, 'WORKFLOW_PAUSED_INVALID_DRAFT', { phase: state.resumeStatus, draftVersion: state.draftVersion });
       return;
     }
     if (!active(state) || await dependencies.isHumanTakenOver(state)) {
-      if (active(state)) { state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); }
+      if (active(state)) { state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); recordEvent(state, 'WORKFLOW_CANCELLED', { reason: 'HUMAN_TAKEOVER' }, 'SUPPRESSED'); }
       return;
     }
     let recipients: string[] = [];
     let lookupFailed = false;
-    try { recipients = group === 'OPS' ? await dependencies.listOps() : await dependencies.listSuppliers(); }
-    catch { lookupFailed = true; }
+    if (state.owner.mode === 'TEST') recipients = [state.owner.recipientUserId];
+    else {
+      try { recipients = group === 'OPS' ? await dependencies.listOps() : await dependencies.listSuppliers(); }
+      catch { lookupFailed = true; }
+    }
     const distinct = [...new Set(recipients.map((id) => id.trim()).filter(Boolean))];
     const attempted = state.attemptedRecipients[group];
     let sentCount = 0;
     let failedCount = lookupFailed ? 1 : 0;
-    const message = shippingMessage(state);
+    const message = state.owner.mode === 'TEST'
+      ? `[TEST ${group}] — ${shippingMessage(state)}`
+      : shippingMessage(state);
     for (const userId of distinct) {
       if (!active(state) || !dependencies.isDraftValid(state)) {
         if (active(state)) {
@@ -164,26 +181,42 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
           state.deadlineAt = null;
           state.updatedAt = dependencies.now();
           persist();
+          recordEvent(state, 'WORKFLOW_PAUSED_INVALID_DRAFT', { phase: state.resumeStatus, draftVersion: state.draftVersion });
         }
         return;
       }
       if (!active(state) || await dependencies.isHumanTakenOver(state)) {
-        if (active(state)) { state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); }
+        if (active(state)) { state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); recordEvent(state, 'WORKFLOW_CANCELLED', { reason: 'HUMAN_TAKEOVER' }, 'SUPPRESSED'); }
         return;
       }
       if (attempted.includes(userId)) continue;
       attempted.push(userId);
       state.updatedAt = dependencies.now();
       persist();
+      recordEvent(state, `${group}_NOTICE_ATTEMPTED`, { recipient: state.owner.mode === 'TEST' ? 'TEST_OWNER' : 'PRODUCTION_ROLE' });
       try {
-        if ((await dependencies.send(userId, message, 'BUSINESS_NOTIFICATION')).success) sentCount++;
-        else failedCount++;
-      } catch { failedCount++; }
+        const success = (await dependencies.send(userId, message, state.owner.mode === 'TEST' ? 'AI_REPLY' : 'BUSINESS_NOTIFICATION', state, () => states.get(state.sessionId) === state)).success;
+        if (success) {
+          sentCount++;
+          if (state.owner.mode === 'TEST') {
+            const test = getTestSessionById(state.owner.conversationSessionId);
+            if (test && isCurrentTestSession(test)) test.messages.push({ role: 'model', content: message, timestamp: dependencies.now() });
+          }
+          recordEvent(state, `${group}_NOTICE_SENT`, { recipient: state.owner.mode === 'TEST' ? 'TEST_OWNER' : 'PRODUCTION_ROLE' }, 'SENT');
+        } else {
+          failedCount++;
+          recordEvent(state, `${group}_NOTICE_FAILED`, { recipient: state.owner.mode === 'TEST' ? 'TEST_OWNER' : 'PRODUCTION_ROLE' }, 'NOT_SENT');
+        }
+      } catch {
+        failedCount++;
+        recordEvent(state, `${group}_NOTICE_FAILED`, { recipient: state.owner.mode === 'TEST' ? 'TEST_OWNER' : 'PRODUCTION_ROLE' }, 'NOT_SENT');
+      }
     }
     state.lastBatchResult = { group, sentCount, failedCount };
     if (active(state)) state.deadlineAt = dependencies.now() + QUOTE_WORKFLOW_WAIT_MS;
     state.updatedAt = dependencies.now();
     persist();
+    recordEvent(state, `${group}_TIMER_STARTED`, { startedAt: state.updatedAt, deadlineAt: state.deadlineAt, durationMs: QUOTE_WORKFLOW_WAIT_MS });
   }
 
   async function begin(owner: Extract<ExpressSessionOwner, { channel: 'ZALO' }>, sessionId: string, draft: ExpressBasicDraft, draftVersion: number, validatedDeliveryTime?: string, generation = 1) {
@@ -195,13 +228,14 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
     };
     states.set(sessionId, state);
     persist();
+    recordEvent(state, 'WORKFLOW_INITIALIZED', { draftVersion, phase: state.status });
     await sendGroup(state, 'OPS');
     return state;
   }
 
   async function updateDraft(session: ExpressBasicSession, _changedFields: string[], valid: boolean): Promise<void> {
     const owner = session.owner;
-    if (owner.channel !== 'ZALO' || owner.mode === 'TEST' || session.status !== 'ACTIVE') return;
+    if (owner.channel !== 'ZALO' || session.status !== 'ACTIVE') return;
     await withLock(session.sessionId, async () => {
       let state = states.get(session.sessionId);
       if (!state) {
@@ -209,6 +243,7 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
         return;
       }
       if (state.status === 'CANCELLED') return;
+      const wasPaused = state.status === 'PAUSED';
       const phase: QuoteWorkflowPhase = state.status === 'PAUSED'
         ? state.resumeStatus || 'WAITING_OPS'
         : state.status === 'WAITING_SUPPLIER' ? 'WAITING_SUPPLIER' : 'WAITING_OPS';
@@ -237,6 +272,7 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
         state.status = 'PAUSED';
         state.deadlineAt = null;
         persist();
+        recordEvent(state, 'WORKFLOW_PAUSED_INVALID_DRAFT', { phase, draftVersion: state.draftVersion });
         return;
       }
       if (state.status === 'SYSTEM_QUOTED') {
@@ -247,6 +283,7 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
       state.resumeStatus = undefined;
       state.deadlineAt = dependencies.now() + QUOTE_WORKFLOW_WAIT_MS;
       persist();
+      recordEvent(state, wasPaused ? 'WORKFLOW_RESUMED' : 'WORKFLOW_RESET', { phase, draftVersion: state.draftVersion, deadlineAt: state.deadlineAt });
       await sendGroup(state, phase === 'WAITING_OPS' ? 'OPS' : 'SUPPLIER');
     });
   }
@@ -254,27 +291,39 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
   async function cancel(sessionId: string): Promise<void> {
     await withLock(sessionId, async () => {
       const state = states.get(sessionId);
-      if (!state || state.status === 'CANCELLED' || state.status === 'SYSTEM_QUOTED') return;
+      if (!state || state.status === 'CANCELLED' || (state.status === 'SYSTEM_QUOTED' && state.owner.mode !== 'TEST')) return;
+      const previousPhase = state.status === 'PAUSED' ? state.resumeStatus : state.status;
       state.status = 'CANCELLED';
       state.deadlineAt = null;
       state.updatedAt = dependencies.now();
       persist();
+      recordEvent(state, 'WORKFLOW_CANCELLED', { reason: 'EXPLICIT_CANCEL', phase: previousPhase || null });
     });
+  }
+
+  async function cancelTestSession(testSessionId: string): Promise<void> {
+    const sessionIds = [...states.values()]
+      .filter((state) => state.owner.mode === 'TEST' && state.owner.conversationSessionId === testSessionId)
+      .map((state) => state.sessionId);
+    await Promise.all(sessionIds.map((sessionId) => cancel(sessionId)));
   }
 
   async function finishSystemQuote(state: QuoteWorkflowState): Promise<void> {
     if (!active(state) || state.status !== 'WAITING_SUPPLIER' || state.quoteAttempted) return;
     if (await dependencies.isHumanTakenOver(state)) {
-      state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); return;
+      state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); recordEvent(state, 'WORKFLOW_CANCELLED', { reason: 'HUMAN_TAKEOVER' }, 'SUPPRESSED'); return;
     }
     if (!dependencies.isDraftValid(state)) {
-      state.resumeStatus = 'WAITING_SUPPLIER'; state.status = 'PAUSED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); return;
+      state.resumeStatus = 'WAITING_SUPPLIER'; state.status = 'PAUSED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist();
+      recordEvent(state, 'WORKFLOW_PAUSED_INVALID_DRAFT', { phase: state.resumeStatus, draftVersion: state.draftVersion });
+      return;
     }
     state.quoteAttempted = true;
     state.status = 'SYSTEM_QUOTED';
     state.deadlineAt = null;
     state.updatedAt = dependencies.now();
     persist(); // Claim the one permitted quote attempt before calculation or outbound delivery.
+    recordEvent(state, 'SYSTEM_QUOTE_STARTED', { draftVersion: state.draftVersion });
     let reply = '';
     try {
       const result = dependencies.createQuote(state);
@@ -296,18 +345,37 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
     state.quoteReply = reply;
     state.updatedAt = dependencies.now();
     persist();
-    if (states.get(state.sessionId) !== state || state.status !== 'SYSTEM_QUOTED' || await dependencies.isHumanTakenOver(state)) return;
+    recordEvent(state, state.quoteRecord ? 'SYSTEM_QUOTE_CALCULATED' : 'SYSTEM_QUOTE_UNAVAILABLE', {
+      hasQuote: Boolean(state.quoteRecord), quoteVersion: state.quoteRecord?.quoteVersion ?? null,
+      quoteStatus: state.quoteRecord?.status ?? null, reply: state.quoteReply,
+    });
+    if (states.get(state.sessionId) !== state || state.status !== 'SYSTEM_QUOTED') return;
+    if (await dependencies.isHumanTakenOver(state)) {
+      if (state.owner.mode === 'TEST') {
+        state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist();
+        recordEvent(state, 'WORKFLOW_CANCELLED', { reason: 'HUMAN_TAKEOVER_AFTER_PRICING' }, 'SUPPRESSED');
+      }
+      return;
+    }
     const message = reply || 'Hiện chưa có báo giá phù hợp cho thông tin vận chuyển này. Nhân viên Đi Chung sẽ hỗ trợ anh/chị tiếp tục ạ.';
     try {
-      const delivered = await dependencies.send(state.owner.recipientUserId, message, 'AI_REPLY');
+      const delivered = await dependencies.send(state.owner.recipientUserId, message, 'AI_REPLY', state, () => states.get(state.sessionId) === state && state.status === 'SYSTEM_QUOTED');
       state.customerDeliveryStatus = delivered.success ? 'SENT' : 'FAILED';
       state.updatedAt = dependencies.now();
       persist();
-      if (delivered.success) await applyDeliveredQuote(state);
+      recordEvent(state, delivered.success ? 'SYSTEM_QUOTE_SENT' : 'SYSTEM_QUOTE_SEND_FAILED', { deliveryStatus: state.customerDeliveryStatus }, delivered.success ? 'SENT' : 'NOT_SENT');
+      if (delivered.success) {
+        if (state.owner.mode === 'TEST') {
+          const test = getTestSessionById(state.owner.conversationSessionId);
+          if (test && isCurrentTestSession(test)) test.messages.push({ role: 'model', content: message, timestamp: dependencies.now() });
+        }
+        await applyDeliveredQuote(state);
+      }
     } catch {
       state.customerDeliveryStatus = 'FAILED';
       state.updatedAt = dependencies.now();
       persist();
+      recordEvent(state, 'SYSTEM_QUOTE_SEND_FAILED', { deliveryStatus: state.customerDeliveryStatus }, 'NOT_SENT');
     }
   }
 
@@ -318,12 +386,13 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
         const state = states.get(candidate.sessionId);
         if (!state || state !== candidate || !active(state) || state.deadlineAt === null || state.deadlineAt > now) return;
         if (await dependencies.isHumanTakenOver(state)) {
-          state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); return;
+          state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); recordEvent(state, 'WORKFLOW_CANCELLED', { reason: 'HUMAN_TAKEOVER' }, 'SUPPRESSED'); return;
         }
         if (!dependencies.isDraftValid(state)) {
-          state.resumeStatus = state.status === 'WAITING_SUPPLIER' ? 'WAITING_SUPPLIER' : 'WAITING_OPS'; state.status = 'PAUSED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); return;
+          state.resumeStatus = state.status === 'WAITING_SUPPLIER' ? 'WAITING_SUPPLIER' : 'WAITING_OPS'; state.status = 'PAUSED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); recordEvent(state, 'WORKFLOW_PAUSED_INVALID_DRAFT', { phase: state.resumeStatus }); return;
         }
         if (state.status === 'WAITING_OPS') {
+          recordEvent(state, 'OPS_TIMER_EXPIRED', { expiredAt: dependencies.now(), phase: 'WAITING_SUPPLIER' });
           state.status = 'WAITING_SUPPLIER';
           state.deadlineAt = dependencies.now() + QUOTE_WORKFLOW_WAIT_MS;
           state.updatedAt = dependencies.now();
@@ -331,7 +400,10 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
           state.attemptedRecipients.SUPPLIER = [];
           persist();
           await sendGroup(state, 'SUPPLIER');
-        } else await finishSystemQuote(state);
+        } else {
+          recordEvent(state, 'SUPPLIER_TIMER_EXPIRED', { expiredAt: dependencies.now() });
+          await finishSystemQuote(state);
+        }
       });
     }
   }
@@ -348,6 +420,7 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
     stop() { if (timer) clearInterval(timer); timer = undefined; },
     updateDraft,
     cancel,
+    cancelTestSession,
     runDue,
     get(sessionId: string) { const state = states.get(sessionId); return state ? structuredClone(state) : undefined; },
     list() { return [...states.values()].map((state) => structuredClone(state)); },
@@ -359,13 +432,32 @@ const productionService = createQuoteWorkflowService({
   now: Date.now,
   listOps: async () => (await listOpsAccounts(databaseState)).map((account) => account.userId),
   listSuppliers: async () => (await listSupplierAccounts(databaseState)).map((account) => account.userId),
-  send: async (userId, text, purpose) => {
+  send: async (userId, text, purpose, state, isCurrentWorkflow) => {
+    if (state.owner.mode === 'TEST') {
+      const test = getTestSessionById(state.owner.conversationSessionId);
+      const session = getSession(state.sessionId);
+      if (!test || !session || !isCurrentTestSession(test) || test.oaId !== state.owner.oaId
+        || test.recipientUserId !== state.owner.recipientUserId || userId !== test.recipientUserId) return { success: false };
+      const aliases = [...new Set([...test.aliases, ...test.aliases.flatMap(getLinkedZaloIds)])];
+      const pauseUntil = await getHumanPauseUntil(aliases);
+      const generation = getConversationGeneration(aliases);
+      const workflowCanSend = () => isCurrentWorkflow() && statesForTestSend(state, session, test, generation, aliases);
+      if (test.isPaused || (pauseUntil && pauseUntil > Date.now()) || !workflowCanSend()) return { success: false };
+      const context: TestSendContext = { testSessionId: test.id, oaId: test.oaId, stillValid: workflowCanSend };
+      return { success: await sendTestScopedReply(userId, text, 'AI_REPLY', context) };
+    }
     const result = purpose === 'AI_REPLY'
       ? await sendChatbotReply(userId, text)
       : await sendOpsShippingNotice(userId, text);
     return { success: typeof result === 'boolean' ? result : result.success };
   },
   isHumanTakenOver: async (state) => {
+    if (state.owner.mode === 'TEST') {
+      const test = getTestSessionById(state.owner.conversationSessionId);
+      const current = getSession(state.sessionId);
+      if (!test || !current || !isCurrentTestSession(test) || test.oaId !== state.owner.oaId
+        || test.recipientUserId !== state.owner.recipientUserId || test.isPaused) return true;
+    }
     const ids = [...new Set([state.owner.recipientUserId, state.owner.customerId, ...(state.owner.customerAliases || [])])];
     const conversation = findExistingConversationSession(ids, state.owner.conversationSessionId);
     if (conversation?.humanTakeover || conversation?.isPaused || ids.some((id) => inMemoryCustomers.get(id)?.human_takeover)) return true;
@@ -376,12 +468,52 @@ const productionService = createQuoteWorkflowService({
     const current = getSession(state.sessionId);
     if (!current || current.status !== 'ACTIVE'
       || currentChangedFields(state.draft, current.draft).length) return false;
+    if (state.owner.mode === 'TEST') {
+      const test = getTestSessionById(state.owner.conversationSessionId);
+      if (!test || !isCurrentTestSession(test) || test.oaId !== state.owner.oaId
+        || test.recipientUserId !== state.owner.recipientUserId || test.isPaused) return false;
+    }
     return getCurrentValidation(current).status === 'VALID';
+  },
+  recordTestEvent: (state, event) => {
+    const test = getTestSessionById(state.owner.conversationSessionId);
+    if (!test || !isCurrentTestSession(test)) return;
+    recordTestTrace(test, {
+      source: 'CONTROL', deliveryStatus: event.deliveryStatus,
+      detail: { workflow: event.name, expressSessionId: state.sessionId, status: state.status, draftVersion: state.draftVersion, ...event.detail },
+    });
   },
   createQuote: (state) => {
     const outcome = maybeGenerateQuote(makeSession(state), { source: 'CHAT', forceRefresh: true });
     return { reply: outcome.quote?.reply || '', quote: outcome.quote || undefined };
   },
+});
+
+function statesForTestSend(
+  state: QuoteWorkflowState,
+  session: ExpressBasicSession,
+  test: NonNullable<ReturnType<typeof getTestSessionById>>,
+  generation: number,
+  aliases: string[],
+): boolean {
+  const statusAllowsSend = state.status === 'WAITING_OPS' || state.status === 'WAITING_SUPPLIER' || state.status === 'SYSTEM_QUOTED';
+  return statusAllowsSend && isCurrentTestSession(test) && isCurrentSession(session)
+    && !test.isPaused && session.status === 'ACTIVE'
+    && test.oaId === state.owner.oaId && test.recipientUserId === state.owner.recipientUserId
+    && session.draftVersion === state.draftVersion && !hasTestHumanTakeover(state)
+    && currentChangedFields(state.draft, session.draft).length === 0
+    && getCurrentValidation(session).status === 'VALID'
+    && getConversationGeneration(aliases) === generation;
+}
+
+function hasTestHumanTakeover(state: QuoteWorkflowState): boolean {
+  const ids = [...new Set([state.owner.recipientUserId, state.owner.customerId, ...(state.owner.customerAliases || [])])];
+  const conversation = findExistingConversationSession(ids, state.owner.conversationSessionId);
+  return Boolean(conversation?.humanTakeover || conversation?.isPaused || ids.some((id) => inMemoryCustomers.get(id)?.human_takeover));
+}
+
+onTestSessionDestroy((test) => {
+  void productionService.cancelTestSession(test.id);
 });
 
 export const quoteWorkflow = {
