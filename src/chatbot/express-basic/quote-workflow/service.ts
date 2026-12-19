@@ -74,7 +74,7 @@ function shippingMessage(state: QuoteWorkflowState): string {
 
 function makeSession(state: QuoteWorkflowState): ExpressBasicSession {
   const current = getSession(state.sessionId);
-  if (current) return { ...structuredClone(current), draft: structuredClone(state.draft), draftVersion: state.draftVersion, validatedDeliveryTime: state.validatedDeliveryTime };
+  if (current) return structuredClone(current);
   return {
     sessionId: state.sessionId, owner: state.owner, formSent: false, formToken: null,
     draftVersion: state.draftVersion, status: 'ACTIVE', draft: structuredClone(state.draft),
@@ -88,12 +88,18 @@ async function applyDeliveredQuote(state: QuoteWorkflowState): Promise<void> {
   if (!quote || quote.status !== 'SUCCESS' || state.customerDeliveryStatus !== 'SENT') return;
   await withSessionLock(state.sessionId, () => {
     const session = getSession(state.sessionId);
-    if (!session || session.status !== 'ACTIVE' || session.draftVersion !== quote.draftVersion) return;
-    if (!session.quoteHistory.some((entry) => entry.quoteVersion === quote.quoteVersion)) session.quoteHistory.push(structuredClone(quote));
+    if (!session || session.status !== 'ACTIVE') return;
+    const quoteStillMatches = quote.draftSnapshot.pickup === session.draft.pickup
+      && quote.draftSnapshot.destination === session.draft.destination
+      && JSON.stringify(quote.draftSnapshot.items) === JSON.stringify(session.draft.items)
+      && quote.draftSnapshot.deliveryTime === session.draft.deliveryTime;
+    if (!quoteStillMatches) return;
+    const deliveredQuote = { ...structuredClone(quote), draftVersion: session.draftVersion, draftSnapshot: structuredClone(session.draft) };
+    if (!session.quoteHistory.some((entry) => entry.quoteVersion === quote.quoteVersion)) session.quoteHistory.push(deliveredQuote);
     session.quoteDelivery[String(quote.quoteVersion)] = 'SENT';
     session.flow ||= { stage: 'COLLECTING_SHIPPING', confirmationVersion: null, confirmedShippingVersion: null, acceptedQuoteVersion: null };
-    session.flow.confirmationVersion = quote.draftVersion;
-    session.flow.confirmedShippingVersion = quote.draftVersion;
+    session.flow.confirmationVersion = session.draftVersion;
+    session.flow.confirmedShippingVersion = session.draftVersion;
     session.flow.acceptedQuoteVersion = null;
     setFlowStage(session, 'WAITING_PRICE_ACCEPTANCE');
     session.updatedAt = Date.now();
@@ -129,6 +135,14 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
     (state.status === 'WAITING_OPS' || state.status === 'WAITING_SUPPLIER');
 
   async function sendGroup(state: QuoteWorkflowState, group: QuoteWorkflowRecipientGroup): Promise<void> {
+    if (active(state) && !dependencies.isDraftValid(state)) {
+      state.resumeStatus = state.status === 'WAITING_SUPPLIER' ? 'WAITING_SUPPLIER' : 'WAITING_OPS';
+      state.status = 'PAUSED';
+      state.deadlineAt = null;
+      state.updatedAt = dependencies.now();
+      persist();
+      return;
+    }
     if (!active(state) || await dependencies.isHumanTakenOver(state)) {
       if (active(state)) { state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); }
       return;
@@ -143,6 +157,16 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
     let failedCount = lookupFailed ? 1 : 0;
     const message = shippingMessage(state);
     for (const userId of distinct) {
+      if (!active(state) || !dependencies.isDraftValid(state)) {
+        if (active(state)) {
+          state.resumeStatus = state.status === 'WAITING_SUPPLIER' ? 'WAITING_SUPPLIER' : 'WAITING_OPS';
+          state.status = 'PAUSED';
+          state.deadlineAt = null;
+          state.updatedAt = dependencies.now();
+          persist();
+        }
+        return;
+      }
       if (!active(state) || await dependencies.isHumanTakenOver(state)) {
         if (active(state)) { state.status = 'CANCELLED'; state.deadlineAt = null; state.updatedAt = dependencies.now(); persist(); }
         return;
@@ -175,7 +199,7 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
     return state;
   }
 
-  async function updateDraft(session: ExpressBasicSession, changedFields: string[], valid: boolean): Promise<void> {
+  async function updateDraft(session: ExpressBasicSession, _changedFields: string[], valid: boolean): Promise<void> {
     const owner = session.owner;
     if (owner.channel !== 'ZALO' || owner.mode === 'TEST' || session.status !== 'ACTIVE') return;
     await withLock(session.sessionId, async () => {
@@ -185,13 +209,23 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
         return;
       }
       if (state.status === 'CANCELLED') return;
-      if (!changedFields.length && state.draftVersion === session.draftVersion) return;
       const phase: QuoteWorkflowPhase = state.status === 'PAUSED'
         ? state.resumeStatus || 'WAITING_OPS'
         : state.status === 'WAITING_SUPPLIER' ? 'WAITING_SUPPLIER' : 'WAITING_OPS';
       const priorDraft = state.draft;
       const actualChanged = currentChangedFields(priorDraft, session.draft);
-      if (!actualChanged.length) return;
+      const isActive = state.status === 'WAITING_OPS' || state.status === 'WAITING_SUPPLIER';
+      const validityChanged = (isActive && !valid) || (state.status === 'PAUSED' && valid);
+      if (!actualChanged.length && !validityChanged) {
+        if (state.draftVersion !== session.draftVersion) {
+          state.draft = structuredClone(session.draft);
+          state.draftVersion = session.draftVersion;
+          state.validatedDeliveryTime = session.validatedDeliveryTime;
+          state.updatedAt = dependencies.now();
+          persist();
+        }
+        return;
+      }
       state.draft = structuredClone(session.draft);
       state.draftVersion = session.draftVersion;
       state.validatedDeliveryTime = session.validatedDeliveryTime;
@@ -248,6 +282,17 @@ export function createQuoteWorkflowService(dependencies: WorkflowDependencies) {
       else { reply = result.reply; state.quoteRecord = result.quote ? structuredClone(result.quote) : undefined; }
     }
     catch { reply = ''; }
+    if (!dependencies.isDraftValid(state)) {
+      state.quoteAttempted = false;
+      state.quoteRecord = undefined;
+      state.quoteReply = undefined;
+      state.resumeStatus = 'WAITING_SUPPLIER';
+      state.status = 'PAUSED';
+      state.deadlineAt = null;
+      state.updatedAt = dependencies.now();
+      persist();
+      return;
+    }
     state.quoteReply = reply;
     state.updatedAt = dependencies.now();
     persist();
@@ -327,7 +372,12 @@ const productionService = createQuoteWorkflowService({
     const pauseUntil = await getHumanPauseUntil(ids);
     return Boolean(pauseUntil && pauseUntil > Date.now());
   },
-  isDraftValid: (state) => getCurrentValidation(makeSession(state)).status === 'VALID',
+  isDraftValid: (state) => {
+    const current = getSession(state.sessionId);
+    if (!current || current.status !== 'ACTIVE'
+      || currentChangedFields(state.draft, current.draft).length) return false;
+    return getCurrentValidation(current).status === 'VALID';
+  },
   createQuote: (state) => {
     const outcome = maybeGenerateQuote(makeSession(state), { source: 'CHAT', forceRefresh: true });
     return { reply: outcome.quote?.reply || '', quote: outcome.quote || undefined };
